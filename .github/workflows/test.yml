@@ -1,5 +1,10 @@
 name: MixHarness
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
 jobs:
   test:
     strategy:
@@ -30,3 +35,42 @@ jobs:
             dist/MixHarness-*.zip
             dist/MixHarness-*.tar.gz
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -lh release-assets
+          cat <<'EOF' > release-notes.md
+          ## MixHarness
+
+          > **平台测试说明**：目前仅 **macOS** 端经过了详细的实机使用与测试；**Windows** 和 **Ubuntu** 版本仅通过了 CI 自动构建与单元测试，尚未做详细实机验证。欢迎大家体验并提交 Issue 或 PR 一起完善！
+
+          ### 主要特性
+          - **LLM Cascading + Gemini 独立监工**：日常轻活由 Gemini 一轮直达，复杂工程升级派给 GPT 并附带施工红线，改动完成后由 Gemini 审查真实 `git diff`。
+          - **任意命令执行与网络放开**：支持通过本机终端或受审批保护的 `run_command` 运行任意构建、打包、脚本、录屏与测试命令；Codex 沙箱默认放开网络访问。
+          - **实时进度与人机协同**：支持 GPT/Codex 主动提问并严格暂停等待回复、独立消息格式的 `Codex · 过程说明` 与节流 `Gemini · 进度解读`、以及中途引导时 Gemini 协同参与。
+          - **多模态与桌面交互**：支持图片/视频附件预览播放、共享窗口与桌面操作（Computer Use）、本地客户端（`agy` / `codex`）与官方 API 双后端。
+
+          ### 下载说明
+          - **macOS**：下载 `MixHarness-macOS-*.zip`，解压后将 `MixHarness.app` 拖入「应用程序」或 `~/Applications`。
+          - **Windows**：下载 `MixHarness-Windows-*.zip`，解压后运行 `MixHarness.exe`（保留同目录 `_internal`）。
+          - **Ubuntu**：下载 `MixHarness-Linux-*.tar.gz`，解压后运行 `./MixHarness`。
+          EOF
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" release-assets/* -R "$GITHUB_REPOSITORY" --title "MixHarness $TAG" --notes-file release-notes.md
+          fi
