@@ -605,13 +605,17 @@ class Engine:
         except Exception:
             return None
 
-    def record_codex_progress(self, job, text, *, milestone=False, visible=False):
+    def record_codex_progress(self, job, text, *, milestone=False, visible=False, commentary=False):
         jid, sid = job["id"], job["sid"]
         if visible:
             try:
                 with self.store.db:
                     self.store.guard(job)
-                    self.store.event(sid, "progress", "openai", text, {"job": jid, "source": "Codex"})
+                    if commentary:
+                        self.store.event(sid, "message", "openai", text,
+                                         {"job": jid, "source": "Codex", "commentary": True, "kind": "commentary"})
+                    else:
+                        self.store.event(sid, "progress", "openai", text, {"job": jid, "source": "Codex"})
                 self.notify(sid)
             except Superseded:
                 return
@@ -821,10 +825,11 @@ class Engine:
         last_instruction = self.store.db.execute("SELECT max(seq) FROM events WHERE sid=? AND actor='user' "
                                                 "AND json_extract(meta,'$.recipient') IS NULL", (sid,)).fetchone()[0] or 0
         entries = [e for e in entries if not e["meta"].get("recipient") or e["seq"] < last_instruction]
-        # 当前需求始终完整传入，较长的输出可通过持久化成果按需取回；跳过临时的进度解读消息以节省 token。
+        # 当前需求始终完整传入，较长的输出可通过持久化成果按需取回；跳过临时的进度解读与过程说明以节省 token。
         history = [{"seq": e["seq"], "from": e["actor"], "type": e["kind"],
                     "text": e["body"] if e["actor"] == "user" else e["body"][:4200], "details": e["meta"]}
-                   for e in entries if e["seq"] > session["context_after"] and not e["meta"].get("narration")]
+                   for e in entries if e["seq"] > session["context_after"]
+                   and not e["meta"].get("narration") and not e["meta"].get("commentary")]
         works = [{"id": w["id"], "kind": w["kind"], "status": w["status"], "title": w["title"],
                   "error": (w["error"] or "")[:600]}
                  for w in reversed(self.store.rows(
@@ -873,6 +878,7 @@ class Engine:
         elif draft and job["kind"] == "report" and not job["cursor"]:
             context["已有草稿"] = draft[0]["draft"]
         context["各来源文件夹的验证命令"] = self.checks(self.sources(session))
+        context["命令执行说明"] = "以上仅为预设快捷检查，并非白名单；可通过 run_command 或本机终端执行任意 shell、编译、打包、拉起程序与录屏命令。"
         self.windows.prepare_context(job, session, request, context)
         if not resume and job["cursor"]:
             context["本次任务的工具记录"] = self.store.rows(
@@ -898,6 +904,7 @@ class Engine:
         entries = self.store.rows("SELECT seq,actor,body,json_extract(meta,'$.model') AS model "
                                   "FROM events WHERE sid=? AND kind='message' AND seq>? "
                                   "AND NOT COALESCE(json_extract(meta,'$.narration'),0) "
+                                  "AND NOT COALESCE(json_extract(meta,'$.commentary'),0) "
                                   "AND (seq<? OR json_extract(meta,'$.reply_to')<?) ORDER BY seq",
                                   sid, session["context_after"], seq, seq)
         attached = self.store.inputs.for_session(sid, min(seq - 1, session["context_after"]))
@@ -916,7 +923,7 @@ class Engine:
             context["中断前的进度"] = job["payload"]["interrupted_turn"]
         if session["context_summary"]:
             context["历史摘要"] = session["context_summary"]
-        request = dict(job, cursor=None, permission="ask", speed=session["speed"],
+        request = dict(job, cursor=None, permission=session["permission"], speed=session["speed"],
                        daybreak=session["daybreak"], context_window=self.settings.context_window)
         self.windows.prepare_context(job, session, request, context)
         resume = (calls and job["backend"] == job["cursor_backend"] == "api"
@@ -954,7 +961,7 @@ class Engine:
             "ORDER BY rowid DESC LIMIT 6", sid)
         if verifications:
             context["可读取的成果"] = verifications
-        request = dict(job, cursor=None, permission="ask", speed=session["speed"],
+        request = dict(job, cursor=None, permission=session["permission"], speed=session["speed"],
                        daybreak=session["daybreak"], context_window=self.settings.context_window)
         resume = (calls and job["backend"] == job["cursor_backend"] == "api"
                   and job["model"] == job["cursor_model"])
@@ -1251,7 +1258,7 @@ class Engine:
                 raise ValueError("请选择当前项目的来源文件夹")
             commands = self.checks(originals)[alias]
             if args["name"] not in commands:
-                raise ValueError("请使用项目已注册的验证命令")
+                raise ValueError("该名称不在预设验证清单中；如需运行任意 shell、构建、脚本或录屏命令，请改用 run_command 工具")
             command = commands[args["name"]]
             isolated_compile = (st.session(sid)["permission"] == "auto" and command == workspace.DEFAULT_CHECKS["python-compile"]
                                 and not self.check_python and not (originals.folders[alias] / ".venv").exists())

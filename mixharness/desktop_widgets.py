@@ -703,6 +703,8 @@ class MessageRow(QWidget):
             meta = event.get("meta", {})
             if meta.get("narration"):
                 title = "Gemini · 进度解读"
+            elif meta.get("commentary"):
+                title = "Codex · 过程说明"
             elif meta.get("needs_input"):
                 title = author + " · 等待你的回复"
             model = meta.get("model")

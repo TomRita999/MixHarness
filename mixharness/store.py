@@ -531,7 +531,7 @@ class Store:
             if not session[provider]:
                 raise ValueError("请先选择对话模型")
             seq = self.record_prompt(session, body, {"direct": True, "recipient": provider}, client_id, draft, attachments)
-            self.enqueue(session, CHAT_JOBS[provider], {"message_seq": seq, "read_only": True})
+            self.enqueue(session, CHAT_JOBS[provider], {"message_seq": seq, "read_only": session["permission"] == "ask"})
         return seq, True
 
     def _message(self, sid, body, client_id, draft=None, attachments=()):

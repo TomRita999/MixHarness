@@ -371,6 +371,88 @@ def is_dot_model(model):
     return model == "gpt-dot" or model.startswith("gpt-") and model.endswith("-dot")
 
 
+def _clean_codex_commentary(text):
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("~~~") or cleaned.startswith("```"):
+        blocks = MarkdownIt().parse(cleaned)
+        if len(blocks) == 1 and blocks[0].type == "fence":
+            cleaned = blocks[0].content.strip()
+    if cleaned.startswith("{"):
+        try:
+            obj = json.loads(cleaned, strict=False)
+            if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                return obj["text"].strip()
+        except Exception:
+            pass
+    return cleaned
+
+
+def _json_candidates(raw):
+    text = (raw or "").strip()
+    if not text:
+        return []
+    candidates = [text]
+    if text.startswith("~~~") or text.startswith("```"):
+        blocks = MarkdownIt().parse(text)
+        if len(blocks) == 1 and blocks[0].type == "fence":
+            candidates.insert(0, blocks[0].content.strip())
+    elif "```" in text:
+        for block in MarkdownIt().parse(text):
+            if block.type == "fence" and block.content.strip().startswith("{"):
+                candidates.append(block.content.strip())
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(text[start:end + 1])
+    return list(dict.fromkeys(candidates))
+
+
+def _parse_client_reply(raw, kind):
+    import re
+    text = (raw or "").strip()
+    if not text:
+        return None
+    for candidate in _json_candidates(text):
+        try:
+            return ClientReply.model_validate_json(candidate)
+        except Exception:
+            pass
+        try:
+            return ClientReply.model_validate(json.loads(candidate, strict=False))
+        except Exception:
+            continue
+    # 兼容模型漏写开头 {"text":" 但保留了结尾 ","calls":[]} 的常见残缺输出
+    tail = re.search(r'"\s*,\s*"calls"\s*:\s*\[\s*\]\s*\}\s*$', text)
+    if tail:
+        body = text[:tail.start()]
+        body = re.sub(r'^\s*\{\s*"text"\s*:\s*"', '', body)
+        try:
+            body = json.loads('"' + body + '"', strict=False)
+        except Exception:
+            body = body.replace('\\n', '\n').replace('\\"', '"')
+        if body.strip():
+            return ClientReply(text=body.strip(), calls=[])
+    # 报告/章节/直聊场景下若模型直接输出了可读正文且不含工具调用，直接作为正文返回而非报错中断
+    if kind in ("report", "section", *CHAT_JOBS.values()) and '"calls"' not in text:
+        return ClientReply(text=text, calls=[])
+    return None
+
+
+def _parse_plan(raw):
+    for candidate in _json_candidates(raw):
+        try:
+            return Plan.model_validate_json(candidate)
+        except Exception:
+            pass
+        try:
+            return Plan.model_validate(json.loads(candidate, strict=False))
+        except Exception:
+            continue
+    return None
+
+
 async def codex_turn(engine, job, cwd, prompt, schema):
     model, effort = job["model"], job["effort"]
     mode = job["permission"]
@@ -456,7 +538,9 @@ async def codex_turn(engine, job, cwd, prompt, schema):
                         pending_question = "\n\n".join(dict.fromkeys(parts))
                         return
                 if phase == "commentary" and text:
-                    engine.record_codex_progress(job, "Codex 说明 · " + text[:260], milestone=True, visible=True)
+                    note = _clean_codex_commentary(text)
+                    if note:
+                        engine.record_codex_progress(job, note[:1200], milestone=True, visible=True, commentary=True)
                 elif text:
                     final = text
             elif method == "item/completed" and params["item"]["type"] == "reasoning":
@@ -654,16 +738,25 @@ async def workflow_turn(engine, job, context, cwd):
             return Turn(new_id(), "", [{"cid": new_id(), "name": "ask_clarification", "args": {"question": str(question)}}])
     else:
         raw = await antigravity_turn(engine, job, cwd, prompt, preview_text=schema is None)
+        if not raw.strip():
+            # Antigravity 续接旧会话偶发返回空串时，重置绑定并干净重试一次。
+            if job["kind"] not in ("gemini_chat", "supervision"):
+                with engine.store.db:
+                    engine.store.db.execute(
+                        "UPDATE sessions SET antigravity_session=NULL,antigravity_seen=0 WHERE id=?",
+                        (job["sid"],),
+                    )
+            raw = await antigravity_turn(engine, job, cwd, prompt, preview_text=schema is None)
     if schema is None:
         return Turn(new_id(), raw)
-    raw = raw.strip()
-    if raw.startswith("~~~") or raw.startswith(chr(96) * 3):
-        blocks = MarkdownIt().parse(raw)
-        if len(blocks) == 1 and blocks[0].type == "fence":
-            raw = blocks[0].content
     if kind == "plan":
-        return Plan.model_validate_json(raw)
-    reply = ClientReply.model_validate_json(raw)
+        parsed_plan = _parse_plan(raw)
+        if parsed_plan is not None:
+            return parsed_plan
+        return Plan.model_validate_json(raw.strip())
+    reply = _parse_client_reply(raw, kind)
+    if reply is None:
+        reply = ClientReply.model_validate_json(raw.strip())
     calls = []
     for call in reply.calls:
         if call.name not in tool_names(kind, job["payload"]):

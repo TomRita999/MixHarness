@@ -396,3 +396,37 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(len(delivered), 1)
             self.assertIn("停止排查 ruffle", delivered[0])
             self.assertIn("报告里补充打包脚本改动说明", store.session(sid)["brief"]["report"])
+
+    def test_client_reply_recovery_and_codex_commentary_message(self):
+        from mixharness.clients import _clean_codex_commentary, _parse_client_reply
+        # 1) 残缺 JSON（漏写开头 {"text":"）与纯文本报告均可优雅恢复
+        broken = '任务已按你的要求完成。","calls":[]}'
+        recovered = _parse_client_reply(broken, "report")
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered.text, "任务已按你的要求完成。")
+        self.assertEqual(recovered.calls, [])
+        # 含未转义换行的 JSON 也能通过 strict=False 解析
+        multiline = '{"text":"第一行\n第二行","calls":[]}'
+        self.assertEqual(_parse_client_reply(multiline, "report").text, "第一行\n第二行")
+        # 报告纯文本回退
+        plain = _parse_client_reply("直接返回的 Markdown 报告正文。", "report")
+        self.assertEqual(plain.text, "直接返回的 Markdown 报告正文。")
+        self.assertIsNone(_parse_client_reply("", "report"))
+        # 2) Codex commentary 解包 JSON 外壳，并以独立 message 发出且不进入后续上下文
+        unwrapped = _clean_codex_commentary('{"text":"白鹭镇两组配对样本已完成。","calls":[]}')
+        self.assertEqual(unwrapped, "白鹭镇两组配对样本已完成。")
+        with open_engine(self.root, self.home) as engine:
+            store = engine.store
+            sid = new_id()
+            with store.db:
+                store.create(sid, str(self.root), "gemini", "gpt", backend="clients")
+                jid = store.enqueue(store.session(sid), "engineering", {"task": "采样对比"})
+                store.db.execute("UPDATE jobs SET status='running' WHERE id=?", (jid,))
+            job = store.one("SELECT j.*,s.backend FROM jobs j JOIN sessions s ON s.id=j.sid WHERE j.id=?", jid)
+            engine.record_codex_progress(job, unwrapped, milestone=True, visible=True, commentary=True)
+            events = store.snapshot(sid)["events"]
+            msgs = [e for e in events if e["kind"] == "message" and e["meta"].get("commentary")]
+            self.assertEqual(len(msgs), 1)
+            self.assertEqual(msgs[0]["body"], "白鹭镇两组配对样本已完成。")
+            _, _, ctx, _ = engine.turn_input(job, store.session(sid), [])
+            self.assertNotIn("白鹭镇两组配对样本已完成", ctx)
