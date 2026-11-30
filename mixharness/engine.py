@@ -56,6 +56,7 @@ class Engine:
         self.client_catalogs = {p: ClientCatalog(c) for p, c in CLIENTS.items()}
         self.client_locks = {}
         self.approval_waiters = {}
+        self.disk_bloat_threshold = workspace.DISK_BLOAT_ALERT_BYTES
         record = self.store.rows("SELECT value FROM preferences WHERE key='agent'")
         self.settings = AgentSettings.model_validate_json(record[0]["value"]) if record else AgentSettings()
         self.signal = asyncio.Event()
@@ -956,6 +957,8 @@ class Engine:
             "GPT 交付说明": (payload.get("engineering_output") or "")[:3000],
             "共享记录": [],
         }
+        if payload.get("disk_bloat"):
+            context["本轮目录体积增量"] = payload["disk_bloat"]
         verifications = self.store.rows(
             "SELECT id,name,meta FROM artifacts WHERE sid=? AND json_extract(meta,'$.kind')='verification' "
             "ORDER BY rowid DESC LIMIT 6", sid)
@@ -1021,6 +1024,15 @@ class Engine:
         try:
             session = await self.gate(job)
             sources = self.sources(session)
+            if job["kind"] == "engineering" and not job["payload"].get("read_only") and "disk_baseline" not in job["payload"]:
+                try:
+                    baseline = await asyncio.to_thread(workspace.measure_workspace_entries, sources, self.home)
+                except Exception:
+                    baseline = {}
+                await self.gate(job)
+                job["payload"]["disk_baseline"] = baseline
+                with self.store.db:
+                    self.store.db.execute("UPDATE jobs SET payload=? WHERE id=?", (pack(job["payload"]), jid))
             if job["kind"] == "verification":
                 self.set_activity(job, "正在核对项目快照")
                 sources = sources.at_snapshot(await self.verify_source(job))
@@ -1085,14 +1097,23 @@ class Engine:
             if job["kind"] == "report" and not reply.calls:
                 await self.check_report_sources(job, session)
             supervise_diff = None
-            if (job["kind"] == "engineering" and not reply.calls
-                    and job["payload"].get("supervise") and not job["payload"].get("read_only")):
-                try:
-                    supervise_diff = await self.file_operation(
-                        sid, asyncio.to_thread(workspace.review_changes, sources, self.home))
-                except Exception:
-                    supervise_diff = {}
-                await self.gate(job)
+            disk_bloat = []
+            if job["kind"] == "engineering" and not reply.calls and not job["payload"].get("read_only"):
+                if "disk_baseline" in job["payload"]:
+                    try:
+                        after_disk = await asyncio.to_thread(workspace.measure_workspace_entries, sources, self.home)
+                        disk_bloat = workspace.detect_workspace_bloat(
+                            job["payload"].get("disk_baseline") or {}, after_disk, threshold_bytes=self.disk_bloat_threshold)
+                    except Exception:
+                        disk_bloat = []
+                    await self.gate(job)
+                if job["payload"].get("supervise"):
+                    try:
+                        supervise_diff = await self.file_operation(
+                            sid, asyncio.to_thread(workspace.review_changes, sources, self.home))
+                    except Exception:
+                        supervise_diff = {}
+                    await self.gate(job)
             if job["kind"] == "verification" and not reply.calls:
                 current = await self.scan_files(sid, workspace.fingerprint, self.sources(session), exclude=self.home)
                 await self.gate(job)
@@ -1126,14 +1147,25 @@ class Engine:
                     if job["kind"] == "verification":
                         evidence = [a for a in evidence if a["meta"].get("source") == job["payload"]["source"]]
                         meta["evidence_status"] = "已记录依据" if evidence or reply.sources else "证据不足"
+                    if disk_bloat:
+                        summary = "、".join(f"{item['folder']}/{item['entry']} (+{item['delta_human']})" for item in disk_bloat[:5])
+                        self.store.event(sid, "progress", "system",
+                                         f"检测到本轮项目目录体积膨胀：{summary}，建议清理临时测试产物",
+                                         {"job": jid, "disk_bloat": disk_bloat})
                     if supervise_diff is not None:
                         review_round = job["payload"].get("review_round", 0)
-                        self.store.enqueue(self.store.session(sid), "supervision", {
+                        sup_payload = {
                             "git_changes": supervise_diff,
                             "constraints": job["payload"].get("constraints", []),
                             "review_round": review_round,
                             "engineering_output": reply.text[:3000],
-                        }, f"监工审查（第 {review_round + 1} 轮）")
+                        }
+                        if job["payload"].get("verification_scope"):
+                            sup_payload["verification_scope"] = job["payload"]["verification_scope"]
+                        if disk_bloat:
+                            sup_payload["disk_bloat"] = disk_bloat
+                        self.store.enqueue(self.store.session(sid), "supervision", sup_payload,
+                                           f"监工审查（第 {review_round + 1} 轮）")
                     self.store.finish(job, reply.text, {"artifact_id": aid, "text": reply.text,
                                       "evidence": evidence, **meta})
         except Superseded:

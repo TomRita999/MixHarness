@@ -23,6 +23,102 @@ EXCLUDED = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mixharness
             "target", "obj", ".cache", ".gradle", ".next", ".nuxt", ".cargo", ".rustup", ".parcel-cache", ".turbo"}
 DEFAULT_CHECKS = {"python-tests": ["@python", "-m", "unittest", "discover", "-v"],
                   "python-compile": ["@python", "-m", "compileall", "-q", "."]}
+DISK_BLOAT_ALERT_BYTES = 200 * 1024 * 1024
+
+
+def format_bytes(size):
+    value = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+
+
+def measure_workspace_entries(sources, exclude=None, max_entries=50000):
+    """快速统计各来源文件夹的顶层条目体积，用于检测单轮工程任务是否遗留大体积临时测试产物。"""
+    skip = Path(exclude).resolve() if exclude else None
+    snapshot = {}
+    scanned = 0
+    for alias, root in sources.folders.items():
+        sizes = {}
+        try:
+            top_entries = list(os.scandir(root))
+        except OSError:
+            snapshot[alias] = sizes
+            continue
+        for top in top_entries:
+            if scanned >= max_entries:
+                break
+            if top.name == ".git" or top.is_symlink():
+                continue
+            try:
+                top_path = Path(top.path).resolve()
+            except OSError:
+                continue
+            if skip and (top_path == skip or top_path.is_relative_to(skip)):
+                continue
+            total = 0
+            try:
+                if top.is_file(follow_symlinks=False):
+                    total = top.stat(follow_symlinks=False).st_size
+                    scanned += 1
+                elif top.is_dir(follow_symlinks=False):
+                    stack = [top.path]
+                    while stack and scanned < max_entries:
+                        current = stack.pop()
+                        try:
+                            with os.scandir(current) as children:
+                                for child in children:
+                                    if scanned >= max_entries:
+                                        break
+                                    scanned += 1
+                                    if child.is_symlink():
+                                        continue
+                                    try:
+                                        if child.is_dir(follow_symlinks=False):
+                                            if skip:
+                                                cpath = Path(child.path).resolve()
+                                                if cpath == skip or cpath.is_relative_to(skip):
+                                                    continue
+                                            stack.append(child.path)
+                                        else:
+                                            total += child.stat(follow_symlinks=False).st_size
+                                    except OSError:
+                                        continue
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            sizes[top.name] = total
+        snapshot[alias] = sizes
+    return snapshot
+
+
+def detect_workspace_bloat(before, after, threshold_bytes=DISK_BLOAT_ALERT_BYTES):
+    """对比任务前后各顶层目录体积，找出超过阈值的新增膨胀项。"""
+    alerts = []
+    for alias, entries in (after or {}).items():
+        prev = (before or {}).get(alias, {})
+        deltas = []
+        for name, size in entries.items():
+            delta = size - prev.get(name, 0)
+            if delta > 0:
+                deltas.append((delta, name, size))
+        deltas.sort(reverse=True)
+        flagged = [item for item in deltas if item[0] >= threshold_bytes]
+        if not flagged and sum(item[0] for item in deltas) >= threshold_bytes:
+            flagged = deltas[:5]
+        for delta, name, size in flagged:
+            alerts.append({
+                "folder": alias,
+                "entry": name,
+                "delta_bytes": delta,
+                "total_bytes": size,
+                "delta_human": format_bytes(delta),
+                "total_human": format_bytes(size),
+            })
+    alerts.sort(key=lambda item: item["delta_bytes"], reverse=True)
+    return alerts
 
 
 def digest(data):
@@ -344,9 +440,11 @@ async def run_check(source, runs, argv, timeout=None, invocation=None, project=N
 
 
 async def run_shell_command(cwd, command):
-    """在真实项目目录中运行构建、打包或测试命令，支持随时取消。"""
+    """在真实项目目录中运行构建、打包或测试命令，注入专属临时目录并在结束后自动回收。"""
     env = {k: v for k, v in os.environ.items() if not any(word in k.upper() for word in ("KEY", "TOKEN", "PASSWORD", "SECRET"))}
     clear_git_context(env)
+    scratch = tempfile.mkdtemp(prefix="mixharness-cmd-")
+    env.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch, MIXHARNESS_TMPDIR=scratch)
     launching = asyncio.create_task(asyncio.create_subprocess_shell(
         command, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -370,6 +468,8 @@ async def run_shell_command(cwd, command):
                     pass
         await process.wait()
         raise
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     output = (raw or b"").decode("utf-8", errors="replace")
     return {"command": command, "cwd": str(cwd), "exit_code": process.returncode, "output": output}
 

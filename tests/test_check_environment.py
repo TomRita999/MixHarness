@@ -1,11 +1,19 @@
 import asyncio
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from mixharness.workspace import run_check, snapshot
+from mixharness.workspace import (
+    Sources,
+    detect_workspace_bloat,
+    measure_workspace_entries,
+    run_check,
+    run_shell_command,
+    snapshot,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,3 +91,33 @@ class CheckEnvironmentTests(unittest.TestCase):
             attempt_dir = log_path.parent
             self.assertFalse((attempt_dir / 'project').exists())
             self.assertFalse((attempt_dir / 'scratch').exists())
+
+    def test_run_shell_command_cleans_scratch_tmpdir_and_bloat_detector_flags_growth(self):
+        scratch = ROOT / '.work' / 'tests'
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            root = Path(directory)
+            project = root / 'proj'
+            home = project / '.mixharness'
+            project.mkdir()
+            home.mkdir()
+            (project / 'app.py').write_text('print("ok")\n', encoding='utf-8')
+
+            # run_shell_command 应注入专属 TMPDIR 并在命令结束后自动清理
+            py_cmd = f'"{sys.executable}" -c "import os, pathlib; p = pathlib.Path(os.environ[\'MIXHARNESS_TMPDIR\']); (p / \'temp.bin\').write_bytes(b\'1\' * 1024); print(p)"'
+            res = asyncio.run(run_shell_command(project, py_cmd))
+            self.assertEqual(res['exit_code'], 0)
+            used_tmp = Path(res['output'].strip().splitlines()[-1])
+            self.assertFalse(used_tmp.exists())
+
+            # 单轮目录膨胀检测应忽略 .mixharness，准确识别新增大临时目录
+            sources = Sources({'本地': project})
+            before = measure_workspace_entries(sources, exclude=home)
+            (home / 'db.bin').write_bytes(b'z' * 5000)
+            (project / '.runtime' / 'checks').mkdir(parents=True)
+            (project / '.runtime' / 'checks' / 'copy.bin').write_bytes(b'x' * 4096)
+            after = measure_workspace_entries(sources, exclude=home)
+            alerts = detect_workspace_bloat(before, after, threshold_bytes=2048)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]['entry'], '.runtime')
+            self.assertEqual(alerts[0]['delta_bytes'], 4096)

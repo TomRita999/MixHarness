@@ -266,19 +266,25 @@ class AgentTests(unittest.TestCase):
             store.db.execute("UPDATE jobs SET status='running' WHERE id=?", (plan_job["id"],))
             store.db.commit()
             store.apply_plan(plan_job, {
-                "engineering": "实现功能", "engineering_mode": "develop",
+                "engineering": "实现功能", "engineering_mode": "develop", "verification_scope": "L0",
                 "report": "写变更总结", "report_after_gpt": True,
                 "constraints": ["禁止私自加硬编码超时"], "supervise": True,
             }, "")
             eng = store.one("SELECT * FROM jobs WHERE sid=? AND kind='engineering'", sid)
             rep = store.one("SELECT * FROM jobs WHERE sid=? AND kind='report'", sid)
             self.assertTrue(eng["payload"]["supervise"])
+            self.assertEqual(eng["payload"]["verification_scope"], "L0")
             self.assertEqual(rep["status"], "waiting")
-            self.assertIn("禁止私自加硬编码超时", instructions(eng))
+            eng_prompt = instructions(eng)
+            self.assertIn("禁止私自加硬编码超时", eng_prompt)
+            self.assertIn("L0（轻量）", eng_prompt)
+            self.assertIn("禁止无意义的哈希/SHA256 校对", eng_prompt)
 
             with store.db:
                 sup_id = store.enqueue(store.session(sid), "supervision", {
                     "git_changes": {"diff": "+ timeout=420"}, "constraints": ["禁止私自加硬编码超时"],
+                    "verification_scope": "L0",
+                    "disk_bloat": [{"folder": "本地", "entry": ".runtime", "delta_human": "312.0 MB"}],
                     "review_round": 0, "engineering_output": "已加7分钟超时",
                 }, "监工审查（第 1 轮）")
                 store.db.execute("UPDATE jobs SET status='done' WHERE id=?", (eng["id"],))
@@ -286,12 +292,15 @@ class AgentTests(unittest.TestCase):
             sup = store.one("SELECT j.*,s.backend FROM jobs j JOIN sessions s ON s.id=j.sid WHERE j.id=?", sup_id)
             _, _, sup_text, _ = engine.turn_input(sup, store.session(sid), [])
             self.assertIn("timeout=420", sup_text)
-            self.assertEqual(json.loads(sup_text)["共享记录"], [])
+            sup_json = json.loads(sup_text)
+            self.assertEqual(sup_json["共享记录"], [])
+            self.assertEqual(sup_json["本轮目录体积增量"][0]["entry"], ".runtime")
 
             with store.db:
                 store.apply_supervision(sup, "reject", "发现私自添加7分钟超时", ["engine.py: 禁止硬编码 timeout=420"])
             rework = store.one("SELECT * FROM jobs WHERE sid=? AND kind='engineering' ORDER BY rowid DESC LIMIT 1", sid)
             self.assertEqual(rework["payload"]["review_round"], 1)
+            self.assertEqual(rework["payload"]["verification_scope"], "L0")
             self.assertIn("禁止硬编码 timeout=420", instructions(rework))
             self.assertEqual(store.job(rep["id"])["status"], "waiting")
 

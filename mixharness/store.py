@@ -794,6 +794,9 @@ class Store:
                                                  s["id"], kind)
                             if previous and previous[0]["payload"].get("read_only"):
                                 payload["read_only"] = True
+                        scope = changes.get("verification_scope")
+                        if scope in ("L0", "L1", "L2") and not payload.get("read_only"):
+                            payload["verification_scope"] = scope
                     if kind == "engineering":
                         if changes.get("constraints"):
                             payload["constraints"] = list(changes["constraints"])
@@ -896,6 +899,8 @@ class Store:
                 "constraints": job["payload"].get("constraints", []),
                 "supervision_feedback": {"summary": summary, "issues": issues},
             }
+            if job["payload"].get("verification_scope"):
+                rework_payload["verification_scope"] = job["payload"]["verification_scope"]
             self.enqueue(session, "engineering", rework_payload, f"返工修复（第 {review_round + 1} 轮）")
         else:
             prefix = "监工提醒（已达最大返工轮次，请确认）" if verdict == "reject" else "监工提醒（需要你拍板）"

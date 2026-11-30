@@ -26,6 +26,7 @@ class Plan(BaseModel):
     interpretation: str = Field(default="", description="给用户的一两句话：交付什么，有哪些前提还需确认。")
     engineering_mode: Literal["inspect", "develop"] | None = Field(default=None, description="只读源码调研用 inspect，需要编辑或运行项目验证用 develop。")
     verification_mode: Literal["inspect", "run_check"] | None = Field(default=None, description="只读核对资料用 inspect，实际运行验证用 run_check。")
+    verification_scope: Literal["L0", "L1", "L2"] = Field(default="L1", description="验证粒度：L0 仅语法/静态检查；L1 仅定向测试受影响模块（默认）；L2 全量测试/重新打包/实机验收。")
     report_after_gpt: bool = Field(default=False, description="报告的内容依赖 GPT 本轮提供的事实或验证结果时为 true。")
     constraints: list[str] = Field(default_factory=list, description="派给 GPT 的施工红线，例如禁止私自加硬编码超时、截断、禁网或删除已有功能。")
     supervise: bool = Field(default=False, description="GPT 修改代码后是否触发 Gemini 监工审查真实 git diff。")
@@ -143,26 +144,36 @@ PROMPTS = {
 2. 需要查源码、改代码或运行任意命令（编译、打包、测试、运行脚本、拉起外部程序、录屏、git/npm/dotnet/cargo 等）时，直接升级派单：engineering 为 GPT 负责的开发或研究任务，verification 为需要单独执行的验证条件，report 为 Gemini 负责的写作或汇总要求。注意：各来源文件夹的验证命令只是快捷预设，绝不是白名单限制——GPT 可以通过本机终端或 run_command 工具执行任意 shell 命令，绝不要以“只注册了 python-tests/python-compile”为由拒绝用户。
 3. 未变化的字段返回 null；有修改时返回完整的新要求；明确取消时返回空字符串。
 4. interpretation 面向用户，简述你理解的交付要求和待确认的前提。把推断标为推断，不要预告已经取得的结果。
-5. 安排或重跑 engineering 时填写 engineering_mode。解释已有项目、查阅源码和总结用 inspect，修改代码、编译打包、运行脚本或实机验证用 develop。
-6. 只要 engineering_mode 为 develop（修改代码），必须在 constraints 中列出施工红线（默认包含：禁止私自加硬编码超时/截断/禁网/静默吞错，禁止删除已有功能或绕过测试），并将 supervise 设为 true，让 Gemini 监工核查真实 git diff；只读 inspect 时 supervise 设为 false。
+5. 安排或重跑 engineering 时填写 engineering_mode，并按改动规模填写 verification_scope：
+   - L0（轻量）：仅改文案、注释、样式或极小配置 → 只做语法/静态检查，禁止全量测试与重新打包；
+   - L1（定向，默认）：单个模块开发或修 Bug → 只跑受影响的 1~2 个定向测试或最小复现，禁止全量测试套件与重新打完整安装包；
+   - L2（全量/实机）：仅当用户明确要求全量回归、重新打包发布、实机录屏验收，或改动核心公共基础设施时使用。
+   日常 L0/L1 改动让 engineering 顺带完成定向检查即可，verification 保持 null，不要重复派生第二轮快照验证。
+6. 只要 engineering_mode 为 develop（修改代码），必须在 constraints 中列出施工红线（默认包含：禁止私自加硬编码超时/截断/禁网/静默吞错，禁止删除已有功能或绕过测试，禁止为小改动触发全量重测，禁止无意义 SHA256/哈希校对，临时测试目录必须固定路径复用并在结束前清理），并将 supervise 设为 true，让 Gemini 监工核查真实 git diff；只读 inspect 时 supervise 设为 false。
 7. 安排 verification 时用 verification_mode 区分只读核对和实际运行。若需要根据 GPT 调研或验证的结果写报告，report_after_gpt 填 true。
 8. 若用户让写作者在缺数据时自行发起验证，将该要求放入 report，verification 保持不变；仅调整读者或篇幅时只更新 report。
 9. 用户要求重跑或已手动改过文件时，将对应任务类型填入 rerun。若本次任务含 followup，安排完成该目标步骤所需的工作，已有要求需要再执行时填写 rerun。派单时 reply 可留空。""",
     "supervision": """你是独立的代码监工（Supervisor），负责对照用户原始需求与施工红线，核查 GPT 本轮产生的真实 git diff。
 不要轻信 GPT 自己的口头汇报，一切以真实 git diff、源码文件（可按需 read_file）与验证记录为准。
-重点排查以下 4 类高频暗坑：
+重点排查以下 5 类高频暗坑：
 1. 私自添加暗限制：硬编码超时、字符/条数截断、禁网沙箱、静默吞错或跳过流程；
 2. 破坏原有功能：误删已有按钮、接口、配置项、边缘逻辑或修改测试来迎合代码；
 3. 资源与 Token 放大坑：无界循环、每轮重复重传全量历史、冗余全表扫描；
-4. 需求跑偏或未遵守施工红线。
+4. 需求跑偏或未遵守施工红线；
+5. 临时产物与磁盘膨胀残留：若“本轮目录体积增量”显示留下未清理的大体积临时测试目录、时间戳副本或重复安装包，要求清理。
 审查结束后必须调用 submit_supervision：无硬伤填 pass；发现明确问题填 reject 并写明具体文件名、位置与原因；遇到需要用户权衡拍板的取舍填 escalate。""",
-    "engineering": """你负责会话中的工程开发与技术研究。用工具先读文件再修改，运行命令验证改动。
+    "engineering": """你负责会话中的工程开发与技术研究。用工具先读文件再修改，按本轮验证粒度做恰当验证。
 你可以自由执行任意 shell 命令（编译、打包、脚本、拉起应用、录屏、git/npm/dotnet/cargo/测试等）：本机客户端下可直接运行终端命令，也可调用 run_command 工具在真实宿主项目目录中执行（不受 mixharness.toml 预设清单限制；若本机沙箱受限访问项目外程序，直接调用 run_command 即可）；run_check 仅用于运行预设快照检查。
 严格遵守施工红线：不要私自加未经要求的硬编码超时、截断、禁网限制或删除原有功能。
+【精简验证与磁盘卫生铁律】
+1. 严格遵守本轮验证粒度（L0/L1/L2）：小改动只跑语法检查或受影响的 1~2 个定向测试，严禁动不动全量重跑测试套件或重新打完整安装包。
+2. 禁止无意义的哈希/SHA256 校对：除非用户明确要求校验发布包校验和、排查文件损坏或实现签名/缓存机制，否则禁止运行 shasum / sha256sum / md5 / cmp 反复校对自己刚写入、复制或构建的文件；确认改动用 git diff --stat、文件修改时间或测试退出码即可。
+3. 临时测试与构建产物必须覆盖复用单一固定目录（或使用 $TMPDIR / $MIXHARNESS_TMPDIR）并在结束时清理（脚本用 trap 清理），严禁按时间戳在项目目录不断新建副本或残留大体积临时目录。
 【严格等待规则】只要需要用户在目标程序里发起操作、点击确认、登录、补充信息或做决定，必须立刻单独调用 ask_clarification 向用户提问，并在同一轮停止一切后续代码修改、命令执行或猜测推进，严格暂停等待用户回复。
 研究与推导需写明前提和依据。完成后用简洁自然的中文说明改动内容与验证结果，避免套话和防御性免责声明。""",
-    "verification": """你负责针对具体问题做验证。检查项目快照、运行验证命令或核对资料来源，如实给出方法、结果与结论。
+    "verification": """你负责针对具体问题做验证。按本轮验证粒度检查项目快照、运行验证命令或核对资料来源，如实给出方法、结果与结论。
 除了 run_check（预设快照检查）外，需要运行未注册的编译、打包、脚本、拉起程序、录屏或自定义测试时，直接通过 run_command 工具或本机终端执行。
+除非用户明确要求核对校验和或排查损坏，否则禁止反复运行 shasum / sha256sum / md5 / cmp 校对文件；临时验证产物必须复用固定目录并在结束前清理，不得在项目内堆积时间戳副本。
 【严格等待规则】只要需要用户配合执行外部操作、登录或提供额外信息，必须立刻单独调用 ask_clarification 向用户提问并停止本轮后续操作，严格等待用户回复。
 如果缺少测试条件或数据，直接说明缺什么，不要堆砌防御性套话。""",
     "report": """你负责面向读者撰写内容，使用自然、通俗易懂的中文和 Markdown，避免机器味和防御性免责声明。
@@ -177,11 +188,22 @@ PROMPTS = {
 }
 
 
+VERIFICATION_SCOPE_GUIDES = {
+    "L0": "本轮验证粒度为 L0（轻量）：仅做语法检查或静态检查即可交卷，禁止跑全量测试套件或重新打包。",
+    "L1": "本轮验证粒度为 L1（定向）：只跑受影响的 1~2 个定向测试或最小复现脚本即可交卷，禁止跑全量测试套件或重新打完整安装包。",
+    "L2": "本轮验证粒度为 L2（全量/实机）：允许执行全量构建、打包与完整回归验证，但中间临时目录仍需复用并在结束前清理。",
+}
+
+
 def instructions(job):
     text = PROMPTS[job["kind"]]
     payload = job.get("payload", {})
     if payload.get("read_only") and job["kind"] not in ("gemini_chat", "gpt_chat"):
         text += "\n本次只读核对已有资料。写明所查文件和支持结论的配置项、函数名或行号。"
+    if job["kind"] in ("engineering", "verification") and not payload.get("read_only"):
+        scope = payload.get("verification_scope")
+        if scope in VERIFICATION_SCOPE_GUIDES:
+            text += "\n" + VERIFICATION_SCOPE_GUIDES[scope]
     if job["kind"] == "engineering":
         if payload.get("constraints"):
             text += "\n施工红线（必须严格遵守）：\n" + "\n".join(f"- {item}" for item in payload["constraints"])
