@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mixharness.workspace import run_check
+from mixharness.workspace import run_check, snapshot
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,3 +48,38 @@ class CheckEnvironmentTests(unittest.TestCase):
             saved = subprocess.run(['git', '-C', str(caller), 'config', '--local', '--get', key],
                                    capture_output=True, text=True, check=True)
             self.assertEqual(saved.stdout.strip(), str(caller))
+
+    def test_snapshot_excludes_runtime_caches_prunes_old_and_check_runner_cleans_copies(self):
+        scratch = ROOT / '.work' / 'tests'
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            root = Path(directory)
+            source = root / 'source'
+            snaps = root / 'snapshots'
+            runs = root / 'runs'
+            (source / '.runtime').mkdir(parents=True)
+            (source / 'target').mkdir(parents=True)
+            (source / '.runtime' / 'huge.bin').write_bytes(b'x' * 4096)
+            (source / 'target' / 'build.bin').write_bytes(b'y' * 4096)
+            code = source / 'app.py'
+            versions = []
+            for i in range(4):
+                code.write_text(f'VALUE = {i}\n', encoding='utf-8')
+                versions.append(snapshot(source, snaps))
+            # 排除 .runtime 和 target，且自动只保留最近 2 份快照
+            kept = [p.name for p in snaps.iterdir() if p.is_dir()]
+            self.assertEqual(len(kept), 2)
+            self.assertIn(versions[-1], kept)
+            latest_dir = snaps / versions[-1]
+            self.assertTrue((latest_dir / 'app.py').is_file())
+            self.assertFalse((latest_dir / '.runtime').exists())
+            self.assertFalse((latest_dir / 'target').exists())
+
+            # run_check 跑完后只保留 output.log 与 result.json，自动删掉 project 与 scratch 副本
+            receipt = asyncio.run(run_check(latest_dir, runs, ['@python', '-m', 'compileall', '-q', '.']))
+            self.assertEqual(receipt['exit_code'], 0)
+            log_path = Path(receipt['log'])
+            self.assertTrue(log_path.is_file())
+            attempt_dir = log_path.parent
+            self.assertFalse((attempt_dir / 'project').exists())
+            self.assertFalse((attempt_dir / 'scratch').exists())

@@ -179,8 +179,11 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(read["sha256"], workspace.digest((backend / "store.py").read_bytes()))
                 self.assertEqual(run["exit_code"], 0)
                 self.assertEqual(run["folder"], "engine")
+                self.assertTrue(Path(run["log"]).is_file())
+                self.assertTrue((Path(run["log"]).parent.parent / "result.json").is_file())
                 run_copy = Path(run["log"]).parent / "project"
-                self.assertTrue((run_copy / "desktop/desktop_style.py").is_file())
-                self.assertTrue(list((run_copy / "engine").rglob("store.*.pyc")))
+                self.assertFalse(run_copy.exists())
+                self.assertFalse(list((snapshot / "engine").rglob("*.pyc")))
+                self.assertFalse(list(backend.rglob("*.pyc")))
                 shutil.copy(ROOT / "mixharness/providers.py", backend)
                 self.assertNotEqual(snapshot.name, workspace.fingerprint(sources))

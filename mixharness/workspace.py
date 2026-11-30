@@ -18,8 +18,9 @@ from filelock import FileLock
 from .store import new_id, now, pack
 
 
-EXCLUDED = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mixharness", ".work",
-            ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".ds_store", "mixharness.toml", "dist", "build"}
+EXCLUDED = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mixharness", ".work", ".runtime",
+            ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".ds_store", "mixharness.toml", "dist", "build",
+            "target", "obj", ".cache", ".gradle", ".next", ".nuxt", ".cargo", ".rustup", ".parcel-cache", ".turbo"}
 DEFAULT_CHECKS = {"python-tests": ["@python", "-m", "unittest", "discover", "-v"],
                   "python-compile": ["@python", "-m", "compileall", "-q", "."]}
 
@@ -231,7 +232,31 @@ def fingerprint(root, copy_to=None, exclude=None, *, cancelled=None):
     return manifest.hexdigest()
 
 
-def snapshot(root, parent, exclude=None, *, cancelled=None):
+def prune_snapshots(parent, keep=2, *, protect=None):
+    """按修改时间只保留最近 keep 份快照，防止长会话持续占用磁盘空间。"""
+    if keep < 1 or not parent.is_dir():
+        return
+    entries = []
+    for item in parent.iterdir():
+        if item.name.startswith(".mixharness-") or not item.is_dir():
+            continue
+        try:
+            entries.append((item.stat().st_mtime, item))
+        except OSError:
+            continue
+    entries.sort(key=lambda pair: pair[0], reverse=True)
+    kept = 0
+    for _, item in entries:
+        if protect is not None and item == protect:
+            kept += 1
+            continue
+        if kept < keep:
+            kept += 1
+            continue
+        shutil.rmtree(item, ignore_errors=True)
+
+
+def snapshot(root, parent, exclude=None, *, cancelled=None, keep=2):
     parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=parent, prefix=".mixharness-"))
     try:
@@ -239,10 +264,16 @@ def snapshot(root, parent, exclude=None, *, cancelled=None):
         target = parent / version
         if not target.exists():
             staging.rename(target)
+        else:
+            try:
+                os.utime(target, None)
+            except OSError:
+                pass
+        prune_snapshots(parent, keep=keep, protect=target)
         return version
     finally:
         if staging.exists():
-            shutil.rmtree(staging)
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def check_commands(config, inherited=None):

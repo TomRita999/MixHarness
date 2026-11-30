@@ -126,7 +126,8 @@ class InputTests(unittest.TestCase):
                 image_sid = window.sid
                 self.assertIn(ICON.name, window.timeline.toPlainText())
                 self.assertFalse(window.inputs.items)
-                window.editor.setPlainText((ROOT / "README.md").read_text(encoding="utf-8").splitlines()[2])
+                readme_summary = next(line for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines() if "跨平台桌面工作台" in line)
+                window.editor.setPlainText(readme_summary)
                 window.send_button.click()
                 window.new_standalone()
                 window.inputs.choose_chat()
