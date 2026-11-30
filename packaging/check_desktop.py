@@ -84,7 +84,8 @@ def main():
         subprocess.run([executable, "--check-worker", run, ROOT / "mixharness", "30", "", ".",
                         "@python", "-m", "compileall", "-f", "."], cwd=work, env=env, check=True, timeout=45)
         result = json.loads((run / "result.json").read_text(encoding="utf-8"))
-        if result["exit_code"] != 0 or "desktop.py" not in result["output"] or not list(run.rglob("desktop.*.pyc")):
+        log_path = Path(result["log"])
+        if result["exit_code"] != 0 or "desktop.py" not in result["output"] or not log_path.is_file() or (log_path.parent / "project").exists():
             raise RuntimeError(result)
         print("桌面应用与命令行已在同一个会话库创建项目。内置 Python 成功编译项目源文件并保存验证日志。")
 
