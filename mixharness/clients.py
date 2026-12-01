@@ -728,6 +728,16 @@ def client_prompt(job, context):
     return prompt, schema
 
 
+def _antigravity_error_text(raw):
+    import re
+    text = (raw or "").strip()
+    if not text or text.startswith("{"):
+        return ""
+    if text.startswith("⚠") and re.search(r"\b(?:code\s+[45]\d\d|NOT_FOUND|INVALID_ARGUMENT|FAILED_PRECONDITION|INTERNAL|UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED)\b", text):
+        return text
+    return ""
+
+
 async def workflow_turn(engine, job, context, cwd):
     kind = job["kind"]
     prompt, schema = client_prompt(job, context)
@@ -737,16 +747,35 @@ async def workflow_turn(engine, job, context, cwd):
         except PlanQuestion as question:
             return Turn(new_id(), "", [{"cid": new_id(), "name": "ask_clarification", "args": {"question": str(question)}}])
     else:
+        was_bound = False
+        if job["kind"] not in ("gemini_chat", "supervision"):
+            try:
+                was_bound = bool(engine.store.session(job["sid"]).get("antigravity_session"))
+            except Exception:
+                was_bound = False
         raw = await antigravity_turn(engine, job, cwd, prompt, preview_text=schema is None)
-        if not raw.strip():
-            # Antigravity 续接旧会话偶发返回空串时，重置绑定并干净重试一次。
+        ag_error = _antigravity_error_text(raw)
+        if not raw.strip() or (ag_error and was_bound):
+            # Antigravity 续接旧会话偶发返回空串或跨模型/过期轨迹 404 时，重置绑定并带完整共享上下文干净重试一次。
+            retry_prompt = prompt
             if job["kind"] not in ("gemini_chat", "supervision"):
                 with engine.store.db:
                     engine.store.db.execute(
                         "UPDATE sessions SET antigravity_session=NULL,antigravity_seen=0 WHERE id=?",
                         (job["sid"],),
                     )
-            raw = await antigravity_turn(engine, job, cwd, prompt, preview_text=schema is None)
+                if hasattr(engine, "turn_input"):
+                    try:
+                        _, _, full_context, _ = engine.turn_input(
+                            job, engine.store.session(job["sid"]), engine.store.calls(job),
+                        )
+                        retry_prompt, _ = client_prompt(job, full_context)
+                    except Exception:
+                        retry_prompt = prompt
+            raw = await antigravity_turn(engine, job, cwd, retry_prompt, preview_text=schema is None)
+            ag_error = _antigravity_error_text(raw)
+        if ag_error:
+            raise ClientError("Antigravity 返回错误：" + ag_error[:600])
     if schema is None:
         return Turn(new_id(), raw)
     if kind == "plan":

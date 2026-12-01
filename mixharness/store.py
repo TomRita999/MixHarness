@@ -74,6 +74,14 @@ class Superseded(Exception):
     pass
 
 
+def _antigravity_base_model(model):
+    value = (model or "").strip().lower()
+    for suffix in ("-xhigh", "-high", "-medium", "-low"):
+        if value.endswith(suffix):
+            return value[:-len(suffix)]
+    return value
+
+
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -713,8 +721,16 @@ class Store:
             old = self.session(sid)
             models = {"gemini": gemini, "openai": openai}
             selected = {p: (efforts or {}).get(p, old["efforts"].get(p, "") if old[p] == m else "") for p, m in models.items()}
-            self.db.execute("UPDATE sessions SET gemini=?,openai=?,efforts=?,daybreak=COALESCE(?,daybreak),speed=? WHERE id=?",
-                            (gemini, openai, pack(selected), daybreak, old["speed"] if openai == old["openai"] else "standard", sid))
+            reset_ag = bool(old.get("antigravity_session")) and _antigravity_base_model(old["gemini"]) != _antigravity_base_model(gemini)
+            if reset_ag:
+                self.db.execute(
+                    "UPDATE sessions SET gemini=?,openai=?,efforts=?,daybreak=COALESCE(?,daybreak),speed=?,"
+                    "antigravity_session=NULL,antigravity_seen=0 WHERE id=?",
+                    (gemini, openai, pack(selected), daybreak, old["speed"] if openai == old["openai"] else "standard", sid),
+                )
+            else:
+                self.db.execute("UPDATE sessions SET gemini=?,openai=?,efforts=?,daybreak=COALESCE(?,daybreak),speed=? WHERE id=?",
+                                (gemini, openai, pack(selected), daybreak, old["speed"] if openai == old["openai"] else "standard", sid))
             for p, model in models.items():
                 if old[p] == model and old["efforts"].get(p, "") == selected[p]:
                     continue

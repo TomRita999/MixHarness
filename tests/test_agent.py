@@ -439,3 +439,58 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(msgs[0]["body"], "白鹭镇两组配对样本已完成。")
             _, _, ctx, _ = engine.turn_input(job, store.session(sid), [])
             self.assertNotIn("白鹭镇两组配对样本已完成", ctx)
+
+    def test_antigravity_model_switch_resets_session_and_404_retries_cleanly(self):
+        from unittest.mock import patch
+        from mixharness import clients
+        with open_engine(self.root, self.home) as engine:
+            store = engine.store
+            sid = new_id()
+            with store.db:
+                store.create(sid, str(self.root), "claude-opus-5-5-medium", "gpt", backend="clients")
+                store.db.execute("UPDATE sessions SET antigravity_session='ag-old', antigravity_seen=42 WHERE id=?", (sid,))
+            # 同模型仅调档位保留底层会话绑定
+            store.set_models(sid, "claude-opus-5-5-high", "gpt")
+            self.assertEqual(store.session(sid)["antigravity_session"], "ag-old")
+            self.assertEqual(store.session(sid)["antigravity_seen"], 42)
+            # 跨模型切换（Opus -> Neon）自动重置底层会话绑定
+            store.set_models(sid, "gemini-4-neon-medium", "gpt")
+            self.assertIsNone(store.session(sid)["antigravity_session"])
+            self.assertEqual(store.session(sid)["antigravity_seen"], 0)
+
+            # 即使历史遗留了旧绑定并收到 Antigravity 文本态 404，也应重置绑定、重拼完整上下文并重试成功
+            engine.submit(sid, "第一条历史消息", new_id())
+            first_seq = store.snapshot(sid)["events"][-1]["seq"]
+            with store.db:
+                store.db.execute("UPDATE sessions SET planned=revision, antigravity_session='ag-stale', antigravity_seen=? WHERE id=?", (first_seq, sid))
+            engine.submit(sid, "第二条新消息", new_id())
+            plan_job = store.one("SELECT j.*,s.backend FROM jobs j JOIN sessions s ON s.id=j.sid WHERE s.id=? AND j.kind='plan' ORDER BY j.rowid DESC LIMIT 1", sid)
+            request, _, incremental_ctx, _ = engine.turn_input(plan_job, store.session(sid), [])
+            self.assertEqual([e["text"] for e in json.loads(incremental_ctx)["共享记录"]], ["第二条新消息"])
+
+            seen_prompts = []
+            responses = [
+                "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+                json.dumps({"engineering": None, "verification": None, "report": None, "reply": "已恢复正常"}),
+            ]
+
+            async def fake_ag_turn(eng, jb, cwd, prompt, **kwargs):
+                seen_prompts.append(prompt)
+                return responses.pop(0)
+
+            with patch.object(clients, "antigravity_turn", side_effect=fake_ag_turn):
+                plan = asyncio.run(clients.workflow_turn(engine, request, incremental_ctx, self.root))
+            self.assertEqual(plan.reply, "已恢复正常")
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertIn("第一条历史消息", seen_prompts[1])
+            self.assertIsNone(store.session(sid)["antigravity_session"])
+            self.assertEqual(store.session(sid)["antigravity_seen"], 0)
+
+            # 若新会话仍然返回 ⚠ 404，应抛出清晰 ClientError 而非 Pydantic JSON 校验错
+            async def fake_ag_404(eng, jb, cwd, prompt, **kwargs):
+                return "⚠ NOT_FOUND (code 404): Requested entity was not found."
+
+            with patch.object(clients, "antigravity_turn", side_effect=fake_ag_404):
+                with self.assertRaises(clients.ClientError) as ctx_err:
+                    asyncio.run(clients.workflow_turn(engine, request, incremental_ctx, self.root))
+            self.assertIn("Antigravity 返回错误", str(ctx_err.exception))
