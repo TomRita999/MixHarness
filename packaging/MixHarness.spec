@@ -25,7 +25,7 @@ a = Analysis(
     hiddenimports=["compileall", "unittest.__main__", "websockets.asyncio.client", "tiktoken_ext.openai_public",
                    *collect_submodules("google.genai", filter=lambda name: not name.startswith("google.genai.tests")),
                    *collect_submodules("openai.resources.responses")],
-    excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6.QtWebEngineCore", "PIL", "uvicorn", "fastapi"],
+    excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6.QtWebEngineCore", "uvicorn", "fastapi"],
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="MixHarness", console=False, icon=str(icon), upx=False)

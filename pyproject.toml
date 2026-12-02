@@ -22,6 +22,7 @@ dependencies = [
     "PySide6-Essentials>=6.8,<7",
     "PySide6-Addons>=6.8,<7",
     "av>=14",
+    "pillow>=11",
     "qasync>=0.28,<0.29",
     "pywinpty>=2,<4; sys_platform == 'win32'",
     "prompt-toolkit>=3.0.48,<4",
