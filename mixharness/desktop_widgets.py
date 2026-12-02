@@ -1,6 +1,8 @@
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 from datetime import datetime
 from math import ceil
@@ -8,7 +10,7 @@ from pathlib import Path
 
 from dotenv import set_key
 from PySide6.QtCore import QBuffer, QEasingCurve, QIODevice, QPoint, QPointF, QPropertyAnimation, QRectF, QSaveFile, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFontDatabase, QFontMetrics, QIcon, QImage, QPainter, QPainterPath, QPalette, QPixmap, QTextCursor
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFontDatabase, QFontMetrics, QIcon, QImage, QPainter, QPainterPath, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QTextBrowser, QTextEdit, QToolButton, QToolTip,
@@ -577,6 +579,39 @@ class ModelPicker(QWidget):
         dialog.open()
 
 
+def file_manager_label():
+    if sys.platform == "darwin":
+        return "在访达中显示"
+    if os.name == "nt":
+        return "在资源管理器中显示"
+    return "在文件管理器中打开"
+
+
+def reveal_in_file_manager(path):
+    target = Path(path)
+    if not target.exists() and not target.parent.is_dir():
+        raise ValueError("文件或目录不存在：" + str(target))
+    if sys.platform == "darwin":
+        if target.is_dir():
+            subprocess.Popen(["open", str(target)])
+        elif target.exists():
+            subprocess.Popen(["open", "-R", str(target)])
+        else:
+            subprocess.Popen(["open", str(target.parent)])
+        return
+    if os.name == "nt":
+        if target.is_dir():
+            subprocess.Popen(["explorer", str(target)])
+        elif target.exists():
+            subprocess.Popen(["explorer", "/select,", str(target)])
+        else:
+            subprocess.Popen(["explorer", str(target.parent)])
+        return
+    folder = target if target.is_dir() else target.parent
+    if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+        raise OSError("无法打开文件管理器：" + str(folder))
+
+
 class Document(QTextBrowser):
     def __init__(self, workspace=None):
         super().__init__()
@@ -629,6 +664,44 @@ class Document(QTextBrowser):
         self.setExtraSelections([])
         self.setToolTip("")
         super().leaveEvent(event)
+
+    def local_link_path(self, point):
+        href = self.anchorAt(point)
+        if not href:
+            return None
+        url = QUrl(href)
+        if url.isLocalFile() and not url.host():
+            return Path(url.toLocalFile())
+        return None
+
+    def reveal_local_file(self, path):
+        try:
+            reveal_in_file_manager(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.information(self, "打开位置", str(exc))
+
+    def build_context_menu(self, pos):
+        menu = self.createStandardContextMenu(pos)
+        local_path = self.local_link_path(pos)
+        if local_path is not None:
+            first = menu.actions()[0] if menu.actions() else None
+            reveal = QAction(file_manager_label(), menu)
+            reveal.triggered.connect(lambda checked=False, target=local_path: self.reveal_local_file(target))
+            copy_path = QAction("复制文件路径", menu)
+            copy_path.triggered.connect(lambda checked=False, text=str(local_path): QApplication.clipboard().setText(text))
+            if first is not None:
+                menu.insertAction(first, reveal)
+                menu.insertAction(first, copy_path)
+                menu.insertSeparator(first)
+            else:
+                menu.addAction(reveal)
+                menu.addAction(copy_path)
+        return menu
+
+    def contextMenuEvent(self, event):
+        menu = self.build_context_menu(event.pos())
+        menu.exec(event.globalPos())
+        menu.deleteLater()
 
     def follow_link(self, url):
         if url.scheme() in ("https", "http", "mailto"):

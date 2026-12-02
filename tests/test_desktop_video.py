@@ -3,7 +3,7 @@ import time
 import unittest
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox, QPushButton
 
@@ -83,16 +83,54 @@ class DesktopVideoTests(unittest.TestCase):
             else:
                 self.fail('播放器未输出画面或播放进度')
             self.assertEqual((frame.width(), frame.height()), (64, 64))
+            # 窗口非模态且支持调整大小，带关闭/最大化按钮与进度控制按钮
+            self.assertEqual(preview.windowModality(), Qt.WindowModality.NonModal)
+            self.assertTrue(bool(preview.windowFlags() & Qt.WindowType.WindowCloseButtonHint))
+            self.assertTrue(bool(preview.windowFlags() & Qt.WindowType.WindowMinMaxButtonsHint))
+            self.assertTrue(preview.isSizeGripEnabled())
+            preview.resize(1024, 640)
+            self.assertEqual((preview.width(), preview.height()), (1024, 640))
+
+            # 播放状态下拖动进度条也应正确跳转并恢复播放状态
+            self.assertTrue(preview.position.isEnabled())
+            self.assertTrue(preview.back_button.isEnabled())
+            self.assertTrue(preview.forward_button.isEnabled())
+            preview.position.sliderPressed.emit()
+            target_slider = preview.position.maximum() // 2
+            preview.position.setValue(target_slider)
+            preview.position.sliderMoved.emit(target_slider)
+            preview.position.sliderReleased.emit()
+            deadline = time.monotonic() + 3
+            while abs(player.position() - player.duration() // 2) > 150 and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertAlmostEqual(player.position(), player.duration() // 2, delta=150)
+            self.assertEqual(player.playbackState(), QMediaPlayer.PlaybackState.PlayingState)
+
+            # 暂停与拖动进度条
             preview.play_button.click()
             self.assertEqual(player.playbackState(), QMediaPlayer.PlaybackState.PausedState)
-            self.assertTrue(preview.position.isEnabled())
             preview.position.setValue(preview.position.maximum() // 2)
             deadline = time.monotonic() + 3
             while abs(player.position() - player.duration() // 2) > 130 and time.monotonic() < deadline:
                 QTest.qWait(10)
             self.assertAlmostEqual(player.position(), player.duration() // 2, delta=130)
+
+            # 倍速切换与快进/后退 10 秒边界夹紧
+            preview.set_playback_rate(1.5)
+            self.assertEqual(preview.speed_button.text(), '1.5x')
+            self.assertAlmostEqual(player.playbackRate(), 1.5, places=2)
+            preview.forward_button.click()
+            QTest.qWait(30)
+            self.assertLessEqual(player.position(), player.duration())
+            preview.back_button.click()
+            QTest.qWait(30)
+            self.assertGreaterEqual(player.position(), 0)
+
+            preview.close_button.click()
+            self.assertFalse(preview.isVisible())
         finally:
-            preview.close()
+            if preview.isVisible():
+                preview.close()
             QTest.qWait(50)
 
     def open_link(self, host, document, path):

@@ -1,6 +1,7 @@
 import io
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QTextFormat, QTextTable
@@ -8,8 +9,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QPlainTextEdit
 from rich.console import Console
 
+import mixharness.desktop_widgets as desktop_widgets
 from mixharness.desktop_style import apply_theme
-from mixharness.desktop_widgets import Document
+from mixharness.desktop_widgets import Document, file_manager_label
 from mixharness.terminal_markdown import THEME, TerminalMarkdown
 from tests.qt_app import application
 
@@ -97,3 +99,35 @@ class MarkdownTests(unittest.TestCase):
         self.assertIn(PROJECT.as_uri(), rendered)
         self.assertNotIn("](", rendered)
         view.close()
+
+    def test_local_link_context_menu_offers_reveal_in_file_manager(self):
+        app = application()
+        view = Document(ROOT)
+        view.resize(640, 300)
+        view.show()
+        caption = f"项目配置 · {PROJECT.name}"
+        view.show_markdown(f"📄 [{caption}](./{PROJECT.name}:{PROJECT_LINE})\n\n[主页]({REPOSITORY})")
+        app.processEvents()
+        doc = view.document()
+
+        local_cursor = doc.find(PROJECT.name)
+        end = view.cursorRect(local_cursor)
+        local_cursor.setPosition(local_cursor.selectionStart())
+        local_pos = view.cursorRect(local_cursor).united(end).center()
+        local_menu = view.build_context_menu(local_pos)
+        actions = {a.text(): a for a in local_menu.actions() if a.text()}
+        label_text = file_manager_label()
+        self.assertIn(label_text, actions)
+        self.assertIn("复制文件路径", actions)
+        with patch.object(desktop_widgets, "reveal_in_file_manager") as reveal_mock:
+            actions[label_text].trigger()
+        reveal_mock.assert_called_once_with(PROJECT)
+
+        web_cursor = doc.find("主页")
+        web_end = view.cursorRect(web_cursor)
+        web_cursor.setPosition(web_cursor.selectionStart())
+        web_pos = view.cursorRect(web_cursor).united(web_end).center()
+        web_menu = view.build_context_menu(web_pos)
+        self.assertNotIn(label_text, [a.text() for a in web_menu.actions()])
+        view.close()
+        app.processEvents()
