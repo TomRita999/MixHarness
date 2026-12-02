@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import shutil
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QTreeWidget, QVBoxLayout, QWidget, QWidgetAction,
 )
 
+from . import video_review
 from .desktop_style import Glyph
 from .desktop_markdown import link_plain_text, render_markdown
 from .markdown_links import HASH_LINE
@@ -928,6 +930,165 @@ class MessageRow(QWidget):
         self.body.setFixedHeight(max(self.body.fontMetrics().height(), ceil(size.height())) + bar + 4)
 
 
+_OVERVIEWS = {"video_overview", "contact_sheet"}
+
+
+def _recorded_path(item):
+    """Do not follow a relocated path or open replacement media from an old event."""
+    if item.get("attachment_id") or not item.get("path") or not item.get("stamp"):
+        return None
+    path = Path(item["path"])
+    if (not path.is_absolute() or path.resolve(strict=True) != path or not path.is_file()
+            or video_review.file_stamp(path) != item["stamp"]):
+        return None
+    return path
+
+
+def _preview_source(parent, item, library):
+    identifier = item.get("attachment_id")
+    if identifier:
+        sid = getattr(parent, "sid", None)  # Stored event session, not a session chosen by the tile.
+        if library is not None and sid and sid == item.get("sid"):
+            meta = library.media_for_session(sid, identifier)
+            prefix = "image/" if item["kind"] == "image" else "video/"
+            if meta["mime"].startswith(prefix):
+                return library.data(identifier), meta["name"]
+    else:
+        path = _recorded_path(item)
+        if path is not None:
+            return path, path.name
+    raise ValueError("无法读取记录时的原文件")
+
+
+def _thumbnail(item):
+    pixmap = QPixmap()
+    encoded = item.get("thumb_b64")
+    if isinstance(encoded, str) and len(encoded) <= 128 * 1024:
+        try:
+            data = base64.b64decode(encoded, validate=True)
+            # Timeline thumbnails are raster images, never document or vector formats.
+            if data.startswith(b"\xff\xd8") or data.startswith(b"\x89PNG\r\n\x1a\n"):
+                pixmap.loadFromData(data)
+        except ValueError:
+            pass
+    return pixmap
+
+
+def open_media_preview(parent, item, input_library=None):
+    kind = item["kind"]
+    title = item.get("label") or item.get("name") or "媒体预览"
+    pixmap = QPixmap()
+    original = False
+    try:
+        source, name = _preview_source(parent, item, input_library)
+        if kind == "video":
+            from .desktop_video import VideoPreview
+            player = VideoPreview(parent.window(), name if isinstance(source, bytes) else source,
+                                  data=source if isinstance(source, bytes) else None)
+            player.open()
+            return player
+        if kind == "image":
+            if isinstance(source, Path):
+                pixmap.load(str(source))
+            else:
+                pixmap.loadFromData(source)
+        elif kind == "video_frame":
+            at = item["timestamp_sec"]
+            frames = video_review.extract_video_frames(source, at, at, count=1, name=name)
+            pixmap.loadFromData(frames["frames"][0]["data"], "JPEG")
+        elif kind in _OVERVIEWS:
+            key = "att:" + item["attachment_id"] if item.get("attachment_id") else None
+            sheet = video_review.probe_and_contact_sheet(source, name=name, cache_key=key)
+            pixmap.loadFromData(sheet["contact_sheet"]["data"], "JPEG")
+        original = not pixmap.isNull() and (not isinstance(source, Path) or _recorded_path(item) == source)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError, RuntimeError):
+        # Media may have moved, changed, or been removed since the event was saved.
+        pass
+    if not original:
+        pixmap = _thumbnail(item)
+
+    # Tie source actions to the tile's lifetime when the timeline switches sessions.
+    dialog = QDialog(parent)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    dialog.setWindowFlag(Qt.WindowType.WindowMinMaxButtonsHint)
+    dialog.setWindowTitle(title)
+    dialog.setSizeGripEnabled(True)
+    dialog.resize(820, 540)
+    layout = QVBoxLayout(dialog)
+    if not original:
+        layout.addWidget(label("原文件不可用，显示记录时的缩略图。" if not pixmap.isNull() else "原文件和缩略图均不可用。", "caption"))
+    scroll = QScrollArea()
+    scroll.setAlignment(ALIGN.AlignCenter)
+    picture = label("")
+    picture.setAccessibleName(title)
+    picture.setPixmap(pixmap)
+    picture.adjustSize()
+    scroll.setWidget(picture)
+    layout.addWidget(scroll, 1)
+    controls = QHBoxLayout()
+    controls.addStretch()
+    if original and kind != "image":
+        controls.addWidget(button("在播放器中打开", lambda: open_media_preview(parent, dict(item, kind="video"), input_library)))
+    elif original and item.get("path") and not item.get("attachment_id"):
+        def reveal():
+            try:
+                path = _recorded_path(item)
+                if path is None:
+                    raise ValueError("原文件已移动或更改")
+                reveal_in_file_manager(path)
+            except (OSError, ValueError, RuntimeError) as exc:
+                QMessageBox.information(dialog, "打开位置", str(exc))
+        controls.addWidget(button(file_manager_label(), reveal))
+    controls.addWidget(button("关闭", dialog.close))
+    layout.addLayout(controls)
+    # A non-modal independent window remains resizable on macOS (unlike a sheet).
+    dialog.show()
+    return dialog
+
+
+class MediaPreviewStrip(QScrollArea):
+    def __init__(self, input_library=None, *, sid=None):
+        super().__init__()
+        self.input_library = input_library
+        self.sid = sid
+        self.seen = set()
+        self.setAccessibleName("模型已查看的媒体")
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFixedHeight(108)
+        tiles = QWidget()
+        self.tiles = QHBoxLayout(tiles)
+        self.tiles.setContentsMargins(1, 0, 1, 0)
+        self.tiles.setSpacing(5)
+        self.tiles.addStretch()
+        self.setWidget(tiles)
+
+    def append(self, items):
+        for item in items:
+            if not isinstance(item, dict) or item.get("kind") not in {"image", "video", "video_frame", *_OVERVIEWS}:
+                continue
+            key = tuple(item.get(k) for k in ("kind", "path", "attachment_id", "timestamp_sec", "label"))
+            if key in self.seen:
+                continue
+            self.seen.add(key)
+            caption = item.get("label") or item.get("name") or "媒体"
+            tile = QToolButton()
+            tile.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            tile.setIcon(QIcon(_thumbnail(item)))
+            tile.setIconSize(QSize(96, 64))
+            tile.setFixedSize(110, 88)
+            tile.setAutoRaise(False)
+            tile.setCursor(Qt.CursorShape.PointingHandCursor)
+            tile.setAccessibleName(caption)
+            tile.setText(tile.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, 100).replace("&", "&&"))
+            at = item.get("timestamp_sec")
+            timestamp = video_review.format_timestamp(at) if isinstance(at, (int, float)) else ""
+            tile.setToolTip("\n".join(s for s in (caption, item.get("path"), timestamp) if s))
+            tile.clicked.connect(lambda checked=False, media=item: open_media_preview(self, media, self.input_library))
+            self.tiles.insertWidget(self.tiles.count() - 1, tile)
+
+
 class Timeline(QScrollArea):
     navigation_changed = Signal()
 
@@ -953,8 +1114,7 @@ class Timeline(QScrollArea):
         self.setWidget(self.canvas)
         self.rows = []
         self.records = []
-        self.group_button = None
-        self.group_body = None
+        self.group_button = self.group_body = self.group_media = None
         self.seen = 0
         self._stick_bottom = False
         self._auto_scrolling = False
@@ -978,7 +1138,7 @@ class Timeline(QScrollArea):
         self.event_rows.clear()
         self.draft_rows.clear()
         self.records.clear()
-        self.group_button = self.group_body = None
+        self.group_button = self.group_body = self.group_media = None
         self.seen = 0
         self._stick_bottom = True
         self.navigation_changed.emit()
@@ -1048,7 +1208,7 @@ class Timeline(QScrollArea):
             row.fit(self.viewport().width() - 4)
         self.navigation_changed.emit()
 
-    def progress(self, text, title=None):
+    def progress(self, text, title=None, media_previews=None, *, sid=None):
         if self.group_button is None:
             group = QFrame()
             box = QVBoxLayout(group)
@@ -1068,6 +1228,12 @@ class Timeline(QScrollArea):
         prior = self.group_body.text()
         self.group_body.setText(prior + "\n" + text if prior else text)
         self.group_button.setText(title or "过程")
+        if media_previews:
+            if self.group_media is None:
+                self.group_media = MediaPreviewStrip(self.input_library, sid=sid)
+                self.group_button.parentWidget().layout().addWidget(self.group_media)
+            if self.group_media.sid == sid:
+                self.group_media.append(media_previews)
 
     def update_events(self, events, colors):
         bar = self.verticalScrollBar()
@@ -1083,6 +1249,8 @@ class Timeline(QScrollArea):
                 continue
             self.seen = event["seq"]
             kind = event["kind"]
+            if kind != "progress":
+                self.group_button = self.group_body = self.group_media = None
             if kind not in ("message", "verification", "failure", "progress", "requirements"):
                 continue
             names = [TYPES[i["kind"]] + " · " + i["name"] for i in event.get("attachments", [])]
@@ -1090,9 +1258,9 @@ class Timeline(QScrollArea):
             self.records.append("\n".join(s for s in [event.get("notice"), event["body"], *trace, *names] if s))
             changed = True
             if kind == "progress":
-                self.progress(event["body"], event.get("approval_label"))
+                self.progress(event["body"], event.get("approval_label"),
+                              event.get("meta", {}).get("media_previews"), sid=event.get("sid"))
                 continue
-            self.group_button = self.group_body = None
             row = MessageRow(event, self.input_library, self.retry, self.workspace, self.expanded_jobs)
             self.event_rows[event["seq"]] = row
             row.fit(self.viewport().width() - 4)

@@ -10,13 +10,14 @@ from dotenv import dotenv_values
 from filelock import FileLock
 from markdown_it import MarkdownIt
 
-from . import workspace
-from .attachments import MAX_IMAGE_TOTAL, MAX_ITEMS
 from .agent_settings import (AUTO_CLIENT_CONTEXT_WINDOW, AgentSettings, PERMISSIONS, SPEEDS,
                              available_speeds, selected_skills, shared_input, skill_catalog)
 from .catalog import ModelCatalog
 from .clients import CLIENTS, ClientCatalog, CodexTurnError, antigravity_turn, private_directory, workflow_turn
 from .providers import FUNCTIONS, GuidanceReply, google_quick, google_turn, openai_turn, tool_names
+from . import video_review, workspace
+from .video_links import video_link_tokens
+from .attachments import MAX_IMAGE_TOTAL, MAX_ITEMS, video_mime
 from .reasoning import api_levels, group_for, model_available, resolve_choice, select_daybreak_model
 from .shared_window import LABELS as WINDOW_LABELS, WINDOW_FUNCTIONS, WindowShares
 from .store import CHAT_JOBS, PROVIDERS, Store, Superseded, accepts_guidance, new_id, now, pack
@@ -46,6 +47,7 @@ class Engine:
         self.steer_workers = {}
         self.narration = {}
         self.previews = {}
+        self.job_images = {}
         self.changes = {}
         self.file_operations = {}
         self.closing_jobs = {}
@@ -544,21 +546,50 @@ class Engine:
                 await self.cleanup_signal.wait()
 
     def describe_inputs(self, items):
-        return self.store.inputs.describe(items)
+        descriptions = self.store.inputs.describe(items)
+        for desc, item in zip(descriptions, items):
+            if item['kind'] == 'video':
+                desc['说明'] = '视觉输入以本次实际附带的时间戳总览图为准；若未收到图片，不要仅凭文件名判断内容。'
+        return descriptions
 
     def image_inputs(self, groups):
-        # 优先保留最近消息的图片，同一张图在同一次请求里只传一份。
-        images = {}
-        size = 0
+        images, size = {}, 0
         for items in reversed(groups):
             for item in reversed(items):
-                if item["kind"] != "image" or item["id"] in images:
+                ident = item['id']
+                if ident in images or len(images) >= MAX_ITEMS:
                     continue
-                if len(images) >= MAX_ITEMS or size + item["size"] > MAX_IMAGE_TOTAL:
+                if item['kind'] == 'video':
+                    key = 'att:' + ident
+                    try:
+                        review = video_review.cached_contact_sheet(key) or video_review.probe_and_contact_sheet(
+                            self.store.inputs.data(ident), name=item['name'], cache_key=key)
+                    except (OSError, ValueError, OverflowError):
+                        continue
+                    image = dict(item, **review['contact_sheet'], preview_kind='video_overview')
+                    image['size'] = len(image['data'])
+                elif item['kind'] == 'image' and size + item['size'] <= MAX_IMAGE_TOTAL:
+                    image = dict(item, data=self.store.inputs.data(ident), preview_kind='image')
+                else:
                     continue
-                images[item["id"]] = dict(item, data=self.store.inputs.data(item["id"]))
-                size += item["size"]
+                if size + image['size'] <= MAX_IMAGE_TOTAL:
+                    images[ident] = image
+                    size += image['size']
         return list(reversed(images.values()))
+
+    @staticmethod
+    def _merge_images(existing, additions):
+        kept, size = [], 0
+        for img in reversed([*existing, *additions]):
+            n = len(img['data'])
+            if size + n <= MAX_IMAGE_TOTAL and len(kept) < MAX_ITEMS:
+                kept.append(img)
+                size += n
+        return kept[::-1]
+
+    def attach_job_images(self, job, request):
+        if frames := self.job_images.get(job['id']):
+            request['images'] = self._merge_images(request.get('images', []), frames)
 
     def restart_for_guidance(self, sid, jid):
         with self.store.db:
@@ -788,13 +819,80 @@ class Engine:
             self.store.db.execute("UPDATE jobs SET status=? WHERE id=?", (status, job["id"]))
         self.notify(job["sid"])
 
-    def record_reads(self, job, source, paths):
+    @staticmethod
+    def media_path(sources, path):
+        path = Path(path)
+        if path.is_absolute():
+            for folder in sources.folders.values():
+                for root in (folder, folder.resolve()):
+                    if path.is_relative_to(root):
+                        return workspace.project_path(folder, path.relative_to(root)).resolve()
+            raise ValueError('路径超出当前项目目录')
+        folder, relative = sources.locate(path)
+        return workspace.project_path(folder, relative).resolve()
+
+    def record_reads(self, job, source, paths, *, media_paths=None, viewed=False):
         files = list(dict.fromkeys(paths))
+        candidates = []
+        sources = self.sources(self.store.session(job['sid']))
+        if job['kind'] == 'verification' and job['payload'].get('source'):
+            sources = sources.at_snapshot(self.home/'snapshots'/job['sid']/job['payload']['source'])
+        for p in (files if media_paths is None else media_paths):
+            if video_review.is_image_path(p) or video_review.is_video_path(p):
+                try:
+                    candidates.append(self.media_path(sources, p))
+                except (OSError, ValueError):
+                    continue
+        previews = video_review.build_media_previews(candidates)
+        meta = {'job': job['id'], 'files_read': files, 'source': source}
+        if previews:
+            meta['media_previews'] = [dict(p, sid=job['sid']) for p in previews]
         with self.store.db:
             self.store.guard(job)
-            self.store.event(job["sid"], "progress", PROVIDERS[job["kind"]], source + " 已读取 " + "、".join(files),
-                             {"job": job["id"], "files_read": files, "source": source})
-        self.notify(job["sid"])
+            self.store.event(job['sid'], 'progress', PROVIDERS[job['kind']],
+                             source + (' 已查看图片：' if viewed else ' 已读取 ') + '、'.join(files), meta)
+        self.notify(job['sid'])
+
+    def record_media_access(self, job, source, paths):
+        self.record_reads(job, source, paths, media_paths=paths, viewed=True)
+
+    def record_input_previews(self, job, images):
+        previews = []
+        for image in images:
+            # 仅记录会话附件，不保存临时共享窗口/桌面画面。
+            if not image.get('id') or not image.get('preview_kind'):
+                continue
+            thumb = video_review.make_thumbnail_data(image['data'])
+            if thumb:
+                previews.append(dict(kind=image['preview_kind'], attachment_id=image['id'], sid=job['sid'],
+                                     label=image['name'], name=image['name'], thumb_b64=thumb['b64']))
+        if previews:
+            with self.store.db:
+                self.store.guard(job)
+                self.store.event(job['sid'], 'progress', PROVIDERS[job['kind']], '本次模型输入附带的画面',
+                                 {'job': job['id'], 'media_previews': previews})
+            self.notify(job['sid'])
+
+    def delivery_reviews(self, sources, text, sid):
+        paths = {}
+        for folder in sources.folders.values():
+            for raw in video_link_tokens(text, folder)[1]:
+                try:
+                    path = self.media_path(sources, raw)
+                    if path.is_file():
+                        paths[path] = None
+                except (ValueError, OSError):
+                    continue
+        reviews, previews = [], []
+        for path in list(paths)[:3]:
+            try:
+                review = video_review.probe_and_contact_sheet(path)
+                reviews.append({k: v for k, v in review.items() if k not in ('thumbnail', 'contact_sheet')})
+                previews.append(dict(kind='video_overview', sid=sid, name=path.name, label='总览 · '+path.name,
+                                     path=str(path), stamp=review['stamp'], thumb_b64=review['thumbnail']['b64']))
+            except (OSError, ValueError, OverflowError) as exc:
+                reviews.append(dict(name=path.name, path=str(path), status='error', error=str(exc)))
+        return reviews, previews, max(0, len(paths)-3)
 
     async def gate(self, job):
         while True:
@@ -828,7 +926,7 @@ class Engine:
         entries = [e for e in entries if not e["meta"].get("recipient") or e["seq"] < last_instruction]
         # 当前需求始终完整传入，较长的输出可通过持久化成果按需取回；跳过临时的进度解读与过程说明以节省 token。
         history = [{"seq": e["seq"], "from": e["actor"], "type": e["kind"],
-                    "text": e["body"] if e["actor"] == "user" else e["body"][:4200], "details": e["meta"]}
+                    "text": e["body"] if e["actor"] == "user" else e["body"][:4200], "details": {k: v for k, v in e["meta"].items() if k != "media_previews"}}
                    for e in entries if e["seq"] > session["context_after"]
                    and not e["meta"].get("narration") and not e["meta"].get("commentary")]
         works = [{"id": w["id"], "kind": w["kind"], "status": w["status"], "title": w["title"],
@@ -896,6 +994,7 @@ class Engine:
         if attached:
             retained = {e["seq"] for e in json.loads(text)["共享记录"]}
             request["images"] = self.image_inputs([items for seq, items in attached.items() if seq == latest or seq in retained])
+        self.attach_job_images(job, request)
         self.windows.attach_image(job, request)
         return request, results, text, seen
 
@@ -942,6 +1041,7 @@ class Engine:
         results, text = shared_input(context, calls if resume else [], limit, strict=strict)
         kept = [e["seq"] for e in json.loads(text)["共享记录"]]
         request["images"] = self.image_inputs([attached[i] for i in [*kept, seq] if i in attached])
+        self.attach_job_images(job, request)
         self.windows.attach_image(job, request)
         return request, results, text, seq
 
@@ -977,6 +1077,23 @@ class Engine:
         strict = bool(limit)
         if not limit and job["backend"] == "clients":
             limit = AUTO_CLIENT_CONTEXT_WINDOW
+        if reviews := payload.get('video_reviews'):
+            context['本轮交付视频视觉概览'] = reviews
+            sources = self.sources(session)
+            for entry in reviews:
+                if entry.get('status') == 'error':
+                    continue
+                try:
+                    path = self.media_path(sources, entry['path'])
+                    if entry['stamp'] != video_review.file_stamp(path):
+                        raise ValueError('交付后文件已更换')
+                    sheet = video_review.probe_and_contact_sheet(path)['contact_sheet']
+                    request.setdefault('images', []).append(sheet)
+                except (ValueError, KeyError, OSError) as exc:
+                    context.setdefault('未附带的画面', []).append(f"{entry['name']}：{exc}")
+            if payload.get('omitted_videos'):
+                context['省略的视频数量'] = payload['omitted_videos']
+        self.attach_job_images(job, request)
         results, text = shared_input(context, calls if resume else [], limit, strict=strict)
         return request, results, text, 0
 
@@ -1037,6 +1154,17 @@ class Engine:
                 self.set_activity(job, "正在核对项目快照")
                 sources = sources.at_snapshot(await self.verify_source(job))
             calls = self.store.calls(job)
+            # 恢复已保存的调用：数据库只有描述，不能把上一进程的抽帧文字冒充当前的图片输入。
+            for call in calls:
+                saved = call['result'] or {}
+                if call['name'] == 'inspect_video_frames' and saved.get('frames'):
+                    try:
+                        args = FUNCTIONS[call['name']][0].model_validate(call['args']).model_dump()
+                        await self.inspect_frames(job, args, sources, saved.get('stamp'))
+                    except (ValueError, OSError, KeyError) as exc:
+                        with self.store.db:
+                            self.store.guard(job)
+                            self.store.tool_result(call, {'error': '恢复抽帧失败：'+str(exc)})
             ordered_calls = sorted(calls, key=lambda c: 0 if c["name"] == "ask_clarification" else 1)
             for call in ordered_calls:
                 if call["result"] is None and not call["child"]:
@@ -1059,6 +1187,8 @@ class Engine:
                 self.set_status(job, "ready")
                 return
             request, results, context, seen = self.turn_input(job, session, calls)
+            if not calls and request.get('images'):
+                self.record_input_previews(job, request['images'])
             self.previews[jid] = ""
 
             def preview(text):
@@ -1098,6 +1228,7 @@ class Engine:
                 await self.check_report_sources(job, session)
             supervise_diff = None
             disk_bloat = []
+            video_reviews, video_previews, omitted = [], [], 0
             if job["kind"] == "engineering" and not reply.calls and not job["payload"].get("read_only"):
                 if "disk_baseline" in job["payload"]:
                     try:
@@ -1107,7 +1238,9 @@ class Engine:
                     except Exception:
                         disk_bloat = []
                     await self.gate(job)
-                if job["payload"].get("supervise"):
+                video_reviews, video_previews, omitted = await asyncio.to_thread(self.delivery_reviews, sources, reply.text, sid)
+                await self.gate(job)
+                if job["payload"].get("supervise") or video_reviews:
                     try:
                         supervise_diff = await self.file_operation(
                             sid, asyncio.to_thread(workspace.review_changes, sources, self.home))
@@ -1164,8 +1297,16 @@ class Engine:
                             sup_payload["verification_scope"] = job["payload"]["verification_scope"]
                         if disk_bloat:
                             sup_payload["disk_bloat"] = disk_bloat
-                        self.store.enqueue(self.store.session(sid), "supervision", sup_payload,
-                                           f"监工审查（第 {review_round + 1} 轮）")
+                        if video_reviews:
+                            sup_payload['video_reviews'] = video_reviews
+                        if omitted:
+                            sup_payload['omitted_videos'] = omitted
+                        sup_jid = self.store.enqueue(self.store.session(sid), 'supervision', sup_payload,
+                                                     f'监工审查（第 {review_round + 1} 轮）')
+                        if video_previews:
+                            self.store.event(sid, 'progress', 'system', '已为 Gemini 视觉评审准备视频总览：' +
+                                             '、'.join(p['name'] for p in video_previews),
+                                             {'job': sup_jid, 'source': 'MixHarness', 'media_previews': video_previews})
                     self.store.finish(job, reply.text, {"artifact_id": aid, "text": reply.text,
                                       "evidence": evidence, **meta})
         except Superseded:
@@ -1192,6 +1333,7 @@ class Engine:
                         result["diagnostic"] = exc.details
                     self.store.finish(job, message[:2200], result, success=False)
         finally:
+            self.job_images.pop(jid, None)
             self.activity.pop(jid, None)
             self.steering.pop(jid, None)
             worker = self.steer_workers.pop(jid, None)
@@ -1204,6 +1346,41 @@ class Engine:
                 await asyncio.gather(narrator, return_exceptions=True)
             self.previews.pop(jid, None)
             self.notify(sid)
+
+    async def inspect_frames(self, job, args, sources, expected=None):
+        raw, sid = args['path'], job['sid']
+        try:
+            attachment = self.store.inputs.media_for_session(sid, raw)
+        except KeyError:
+            attachment = None
+        if attachment:
+            if not video_mime(attachment['name']):
+                raise ValueError('不是视频附件')
+            source, name = self.store.inputs.data(raw), attachment['name']
+            location = dict(path='', attachment_id=raw, stamp=None)
+        else:
+            source = self.media_path(sources, raw)
+            if not video_mime(source) or not source.is_file():
+                raise ValueError('未找到本项目中的视频或本会话中的视频附件')
+            name = source.name
+            location = dict(path=str(source), attachment_id='', stamp=video_review.file_stamp(source))
+            delivery = next((r for r in job['payload'].get('video_reviews', []) if r['path'] == str(source)), {})
+            if (expected and expected != location['stamp']) or (delivery.get('stamp') and delivery['stamp'] != location['stamp']):
+                raise ValueError('原视频已被替换，不能沿用之前的画面证据')
+        extracted = await asyncio.to_thread(video_review.extract_video_frames, source, args['start_sec'], args['end_sec'],
+                                            count=args['count'], name=name)
+        await self.gate(job)
+        if location['path'] and location['stamp'] != video_review.file_stamp(source):
+            raise ValueError('视频在抽帧期间发生变化')
+        images, previews, labels = [], [], []
+        for frame in extracted['frames']:
+            images.append({k: frame[k] for k in ('name', 'mime', 'data')})
+            labels.append({k: frame[k] for k in ('timestamp_sec', 'label')})
+            previews.append(dict(location, **labels[-1], kind='video_frame', sid=sid, name=name,
+                                 thumb_b64=frame['thumb_b64']))
+        self.job_images[job['id']] = self._merge_images(self.job_images.get(job['id'], []), images)
+        return dict(extracted, path=raw, frames=labels, stamp=location['stamp'],
+                    note='请结合本轮实际附带且标有时间戳的画面进行核查。'), previews
 
     async def tool(self, job, call, sources):
         name = call["name"]
@@ -1263,6 +1440,16 @@ class Engine:
                 child = st.enqueue(st.session(sid), "section", args, args["title"])
                 st.tool_result(call, {"section_task": child, "title": args["title"]})
                 st.event(sid, "progress", "gemini", "开始撰写章节「" + args["title"] + "」", {"job": child})
+            self.notify(sid)
+            return
+        if name == 'inspect_video_frames':
+            result, previews = await self.inspect_frames(job, args, sources)
+            with st.db:
+                st.guard(job)
+                st.tool_result(call, result)
+                st.event(sid, 'progress', PROVIDERS[job['kind']],
+                         f"已截取 {result['name']} 的 {len(previews)} 张画面，供下一轮细查",
+                         {'job': jid, 'tool': name, 'media_previews': previews})
             self.notify(sid)
             return
         if name == "list_files":

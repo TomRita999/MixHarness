@@ -16,6 +16,7 @@ from .agent_settings import codex_speeds
 from .attachments import Attachment, MAX_REFERENCE, image_parts
 from .client_rpc import ClientError, Rpc, executable
 from .providers import FUNCTIONS, PROMPTS, Plan, Turn, declarations, instructions, tool_names
+from . import video_review
 from .reasoning import antigravity_groups, model_available, model_group
 from .store import CHAT_JOBS, PROVIDERS, new_id, pack
 
@@ -332,17 +333,20 @@ async def client_approval(engine, job, method, params, *, read_only=False):
     return {"decision": "accept" if allowed else "decline"}
 
 
-def project_reads(engine, job, cwd, paths, client, directory=None):
-    files = []
+def project_reads(engine, job, cwd, paths, client, directory=None, *, viewed=False):
+    files, media = [], []
     root = Path(cwd).resolve()
     for path in paths:
         if not path:
             continue
-        target = (root / (directory or ".") / path).resolve()
+        raw = root / (directory or '.') / path
+        target = raw.resolve()
         if target.is_relative_to(root) and target.is_file():
             files.append(target.relative_to(root).as_posix())
+            if video_review.is_image_path(target) or video_review.is_video_path(target):
+                media.append(raw)
     if files:
-        engine.record_reads(job, client, files)
+        engine.record_reads(job, client, files, media_paths=media, viewed=viewed)
 
 
 @asynccontextmanager
@@ -550,6 +554,10 @@ async def codex_turn(engine, job, cwd, prompt, schema):
                     engine.record_codex_progress(job, "思考：" + summary[:200], milestone=False, visible=False)
             elif method == "item/completed" and params["item"]["type"] == "plan":
                 plan_text = params["item"]["text"]
+            elif method == 'item/completed' and params['item']['type'] == 'imageView':
+                item = params['item']
+                if item.get('path') and item.get('status', 'completed') == 'completed':
+                    project_reads(engine, job, cwd, [item['path']], 'Codex', viewed=True)
             elif method == "item/completed" and params["item"]["type"] == "commandExecution":
                 item = params["item"]
                 cmd = (item.get("command") or "")[:500]

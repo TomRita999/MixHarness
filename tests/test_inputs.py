@@ -81,9 +81,18 @@ class InputTests(unittest.TestCase):
                     job = store.one('SELECT j.*,s.backend FROM jobs j JOIN sessions s ON j.sid=s.id WHERE j.sid=?', sid)
                     request, _, context, _ = engine.turn_input(job, store.session(sid), [])
                     description, = json.loads(context)['当前消息附件']
+                    self.assertTrue(description.pop('说明'))
                     self.assertEqual(description, {'类型': '视频', '名称': item.name, '媒体类型': 'video/mp4',
                                                    '字节数': len(data), '附件编号': item.id})
-                    self.assertEqual(request['images'], [])
+                    sheet, = request['images']
+                    self.assertEqual((sheet['id'], sheet['mime'], sheet['preview_kind']),
+                                     (item.id, 'image/jpeg', 'video_overview'))
+                    self.assertTrue(sheet['data'].startswith(b'\xff\xd8'))
+                    for provider in ('codex', 'antigravity', 'openai', 'gemini'):
+                        _, part = image_parts([sheet], provider)
+                        encoded = part.get('data') or (part.get('url') or part['image_url']).split(',', 1)[1]
+                        self.assertEqual(base64.b64decode(encoded), sheet['data'])
+                        self.assertNotIn(encoded, context)
                     saved, = store.inputs.for_session(sid)[seq]
                     self.assertEqual(store.inputs.data(saved['id']), data)
 

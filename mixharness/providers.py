@@ -63,6 +63,13 @@ class ReadArtifact(Arguments):
     offset: int = Field(default=0, ge=0)
 
 
+class InspectVideoFrames(Arguments):
+    path: str = Field(min_length=1, description="项目内视频路径或本会话的视频附件编号。")
+    start_sec: float = Field(default=0, ge=0, allow_inf_nan=False, description="起始秒数。")
+    end_sec: float = Field(default=0, ge=0, allow_inf_nan=False, description="结束秒数；省略时查看起点附近。")
+    count: int = Field(default=6, ge=1, le=6, description="最多取几帧。")
+
+
 class Verify(Arguments):
     section: str = Field(min_length=1)
     question: str = Field(min_length=1)
@@ -104,6 +111,7 @@ class SupervisionVerdict(Arguments):
 
 FUNCTIONS = {
     **WINDOW_FUNCTIONS,
+    "inspect_video_frames": (InspectVideoFrames, "按时间段细查视频；下一次请求附带最多 6 张标有实际时间戳的画面。"),
     "assess_goal": (GoalAssessment, "根据本轮实际交付与验证记录更新目标进度。"),
     "ask_clarification": (Clarification, "需要用户提供额外信息、在外部程序中执行操作/确认或做方案选择时，直接向用户提问并暂停当前任务等待回复。"),
     "submit_supervision": (SupervisionVerdict, "提交对 GPT 代码改动的监工审查结论（pass / reject / escalate）。"),
@@ -119,14 +127,14 @@ FUNCTIONS = {
 }
 TOOLS = {
     "gemini_chat": [], "gpt_chat": [],
-    "side": ["list_files", "read_file", "read_artifact"],
-    "proposal": ["list_files", "read_file", "read_artifact", "ask_clarification"],
-    "goal_check": ["list_files", "read_file", "read_artifact", "assess_goal"],
-    "supervision": ["read_file", "read_artifact", "submit_supervision"],
-    "engineering": ["list_files", "read_file", "edit_file", "run_check", "run_command", "read_artifact", "ask_clarification"],
-    "verification": ["list_files", "read_file", "run_check", "run_command", "read_artifact", "ask_clarification"],
-    "report": ["read_artifact", "save_section", "draft_section", "request_verification"],
-    "section": ["read_artifact", "save_section", "request_verification"],
+    "side": ["list_files", "read_file", "read_artifact", "inspect_video_frames"],
+    "proposal": ["list_files", "read_file", "read_artifact", "inspect_video_frames", "ask_clarification"],
+    "goal_check": ["list_files", "read_file", "read_artifact", "inspect_video_frames", "assess_goal"],
+    "supervision": ["read_file", "read_artifact", "inspect_video_frames", "submit_supervision"],
+    "engineering": ["list_files", "read_file", "edit_file", "run_check", "run_command", "read_artifact", "inspect_video_frames", "ask_clarification"],
+    "verification": ["list_files", "read_file", "run_check", "run_command", "read_artifact", "inspect_video_frames", "ask_clarification"],
+    "report": ["read_artifact", "inspect_video_frames", "save_section", "draft_section", "request_verification"],
+    "section": ["read_artifact", "inspect_video_frames", "save_section", "request_verification"],
 }
 
 PROMPTS = {
@@ -155,7 +163,8 @@ PROMPTS = {
 9. 用户要求重跑或已手动改过文件时，将对应任务类型填入 rerun。若本次任务含 followup，安排完成该目标步骤所需的工作，已有要求需要再执行时填写 rerun。派单时 reply 可留空。""",
     "supervision": """你是独立的代码监工（Supervisor），负责对照用户原始需求与施工红线，核查 GPT 本轮产生的真实 git diff。
 不要轻信 GPT 自己的口头汇报，一切以真实 git diff、源码文件（可按需 read_file）与验证记录为准。
-重点排查以下 5 类高频暗坑：
+重点排查以下问题，包括视频视觉验收：若附带本轮交付视频，对照用户的动作、特效等要求核查总览图。黑屏或静止提示只是稀疏抽样线索。发现疑点，先调用 inspect_video_frames 放大对应区间；reject 必须写明文件名、时间范围和可观察的具体问题。缺少画面、未审完或证据不足不要 pass 或猜测，无法确认时 escalate。抽帧不能验证声音或证明没有掉帧。
+另查以下 5 类高频暗坑：
 1. 私自添加暗限制：硬编码超时、字符/条数截断、禁网沙箱、静默吞错或跳过流程；
 2. 破坏原有功能：误删已有按钮、接口、配置项、边缘逻辑或修改测试来迎合代码；
 3. 资源与 Token 放大坑：无界循环、每轮重复重传全量历史、冗余全表扫描；
@@ -176,7 +185,7 @@ PROMPTS = {
 除非用户明确要求核对校验和或排查损坏，否则禁止反复运行 shasum / sha256sum / md5 / cmp 校对文件；临时验证产物必须复用固定目录并在结束前清理，不得在项目内堆积时间戳副本。
 【严格等待规则】只要需要用户配合执行外部操作、登录或提供额外信息，必须立刻单独调用 ask_clarification 向用户提问并停止本轮后续操作，严格等待用户回复。
 如果缺少测试条件或数据，直接说明缺什么，不要堆砌防御性套话。""",
-    "report": """你负责面向读者撰写内容，使用自然、通俗易懂的中文和 Markdown，避免机器味和防御性免责声明。
+    "report": """需要引用视频细节时，用 inspect_video_frames 核查对应时间段，并注明文件名与时间戳。你负责面向读者撰写内容，使用自然、通俗易懂的中文和 Markdown，避免机器味和防御性免责声明。
 长文可用 save_section 保存章节，等待验证期间可用 draft_section 并行撰写其他章节。
 先给出回答，再用简短段落解释依据。用真正的 Markdown 标题、列表、表格和代码块，避免字符画、装饰分隔线和整篇套代码围栏。
 引用工程或验证结论时核对任务状态与实际成果。GPT 失败时说明缺失的依据，分别标明自己查到的文件和仍未核实的推断。
