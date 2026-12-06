@@ -167,6 +167,9 @@ def apply_theme(app, name):
         QToolButton#effort { color: $muted; padding: 3px 8px 3px 3px; font-size: 12px; border-radius: 8px; }
         QToolButton#effort:hover { color: $ink; }
         QToolButton#effort:disabled { color: $muted; }
+        QToolButton#scopePill { font-size: 12px; color: $muted; padding: 3px 10px; border-radius: 7px; }
+        QToolButton#scopePill:hover { color: $ink; background: $hover; }
+        QToolButton#scopePill:checked { color: $ink; background: $selected; font-weight: 500; }
 
         QComboBox { background: transparent; border: 1px solid $line; border-radius: 8px; combobox-popup: 0;
                     padding: 4px 24px 4px 10px; font-size: 12px; color: $secondary; min-height: 18px; }

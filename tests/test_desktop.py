@@ -331,7 +331,11 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual([t["status"] for t in engine.store.snapshot(sid)["tasks"]], ["obsolete", "ready"])
                 QTest.mouseClick(window.inspect_button, Qt.MouseButton.LeftButton)
                 self.assertTrue(window.inspector.isVisible())
-                self.assertEqual(window.tasks.count(), 2)
+                self.assertEqual(window.tasks.count(), 1)
+                self.assertIn("待执行", window.tasks.item(0).text())
+                window.set_inspector_scope("all")
+                self.assertEqual(window.tasks.count(), 3)  # 两个轮次标题；旧任务默认收起。
+                window.set_inspector_scope("current")
                 window.connections()
                 dialog = window.findChild(SettingsDialog)
                 self.assertTrue(dialog.isVisible())

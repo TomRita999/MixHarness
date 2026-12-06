@@ -5,11 +5,12 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QPoint, QProcess, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QIcon, QKeySequence, QPalette
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QBoxLayout, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QHeaderView, QInputDialog,
+    QAbstractItemView, QApplication, QBoxLayout, QButtonGroup, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QHeaderView, QInputDialog,
     QFormLayout, QLineEdit, QListWidget, QListWidgetItem, QProgressBar,
-    QMainWindow, QMenu, QMessageBox, QSizePolicy, QSplitter, QTabWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QWidgetAction,
+    QMainWindow, QMenu, QMessageBox, QSizePolicy, QSplitter, QTabWidget, QToolButton, QTreeWidgetItem, QVBoxLayout, QWidget, QWidgetAction,
 )
 
+from . import inspector_view
 from .desktop_projects import ArchiveDialog, ProjectDialog
 from .desktop_chrome import TitleBar, hide_macos_title
 from .desktop_agent import AgentDialog, ApprovalDialog
@@ -29,11 +30,12 @@ from .desktop_widgets import (
 )
 from .providers import MODELS
 from .clients import CLIENTS, is_dot_model
-from .reasoning import LEVEL_NAMES, group_for, model_available, resolve_choice, select_daybreak_model
+from .reasoning import group_for, model_available, resolve_choice, select_daybreak_model
 from .store import ACTIVE_STATUSES, CHAT_JOBS, GOAL_STATES, LABELS, MODES, MODE_TITLES, PROVIDERS, STATUSES, accepts_guidance, new_id
 
 
 USER_ROLE = Qt.ItemDataRole.UserRole
+INSPECTOR_TOGGLE_ROLE = USER_ROLE + 1
 RECIPIENTS = {"": "双模型协作", "gemini": "Gemini", "openai": "GPT"}
 
 
@@ -58,6 +60,10 @@ class Window(QMainWindow):
         self.preview_text = ""
         self.history_key = None
         self.inspector_rows = {}
+        self.inspector_scope = 'current'
+        self.inspector_expanded_rounds = {}
+        self.inspector_expanded_logs = set()
+        self.inspector_badges = {}
         self.config_revision = engine.config_revision
         self.setWindowTitle("MixHarness")
         self.setWindowIcon(QIcon(str(RESOURCES / "app.png")))
@@ -455,9 +461,29 @@ class Window(QMainWindow):
         row.addWidget(label("任务与成果", "panelTitle"), 1)
         row.addWidget(button("关闭面板", self.toggle_inspector, "close", icon_only=True))
         col.addLayout(row)
+        self.inspector_bar = QWidget()
+        scope_bar = QHBoxLayout(self.inspector_bar)
+        scope_bar.setContentsMargins(0, 0, 0, 0)
+        self.scope_current, self.scope_all = QToolButton(), QToolButton()
+        group = QButtonGroup(self.inspector_bar)
+        for control, title, scope in ((self.scope_current, '本轮', 'current'), (self.scope_all, '全部', 'all')):
+            control.setObjectName('scopePill')
+            control.setText(title)
+            control.setCheckable(True)
+            group.addButton(control)
+            control.clicked.connect(lambda _checked, value=scope: self.set_inspector_scope(value))
+            scope_bar.addWidget(control)
+        self.scope_current.setChecked(True)
+        scope_bar.addStretch()
+        self.inspector_badge = label('', 'caption')
+        scope_bar.addWidget(self.inspector_badge)
+        col.addWidget(self.inspector_bar)
         self.tabs = QTabWidget()
         self.tasks = QListWidget()
         self.assets = QListWidget()
+        for listing in (self.tasks, self.assets):
+            listing.itemClicked.connect(self.toggle_inspector_item)
+            listing.installEventFilter(self)
         self.brief = Document()
         for view, title in ((self.tasks, "任务"), (self.assets, "成果"), (self.brief, "需求")):
             view.setAccessibleName(title)
@@ -984,6 +1010,9 @@ class Window(QMainWindow):
         if hasattr(self, "state"):
             self.save_draft()
         self.pid, self.sid = pid, sid
+        self.inspector_expanded_rounds.clear()
+        self.inspector_expanded_logs.clear()
+        self.inspector_rows.clear()
         location = pid, sid
         if self.location_index < 0 or self.locations[self.location_index] != location:
             self.locations[self.location_index + 1:] = [location]
@@ -1437,49 +1466,69 @@ class Window(QMainWindow):
             self.inspector.show()
             self.tabs.setCurrentWidget(self.tasks)
 
+    def set_inspector_scope(self, scope):
+        self.inspector_scope = scope
+        (self.scope_all if scope == 'all' else self.scope_current).setChecked(True)
+        self.fill_inspector()
+
+    def toggle_inspector_item(self, item):
+        token = item.data(INSPECTOR_TOGGLE_ROLE) if item else None
+        if not token:
+            return False
+        kind, key = token
+        if kind == 'round':
+            tab = 'tasks' if item.listWidget() == self.tasks else 'artifacts'
+            self.inspector_expanded_rounds[tab, key] = not item.text().startswith('▾')
+        elif key in self.inspector_expanded_logs:
+            self.inspector_expanded_logs.remove(key)
+        else:
+            self.inspector_expanded_logs.add(key)
+        self.fill_inspector()
+        return True
+
     def fill_inspector(self):
-        for widget, key in ((self.tasks, "tasks"), (self.assets, "artifacts")):
-            rows = [(r["id"], r["title"], r["status"], r["model"], r["effort"]) if key == "tasks"
-                    else (r["id"], r["name"]) for r in self.state[key]]
-            if rows == self.inspector_rows.get(key):
+        rounds = inspector_view.group_rounds(self.state)
+        opts = dict(scope=self.inspector_scope, expanded_rounds=self.inspector_expanded_rounds, rounds=rounds)
+        panels = ((self.tasks, 'tasks', inspector_view.build_task_rows(self.state, **opts)),
+                  (self.assets, 'artifacts', inspector_view.build_artifact_rows(
+                      self.state, expanded_logs=self.inspector_expanded_logs, **opts)))
+        muted = QColor(THEMES[self.theme]['muted'])
+        for widget, key, (rows, badge) in panels:
+            self.inspector_badges[key] = badge
+            signature = (self.inspector_scope, self.theme, rows)
+            if signature == self.inspector_rows.get(key):
                 continue
-            self.inspector_rows[key] = rows
+            self.inspector_rows[key] = signature
             current = widget.currentItem()
-            selected = current.data(USER_ROLE) if current else None
-            entries = list(reversed(self.state[key]))
-            same_items = [widget.item(i).data(USER_ROLE) for i in range(widget.count())] == [r["id"] for r in entries]
+            selected = (current.data(USER_ROLE), current.data(INSPECTOR_TOGGLE_ROLE)) if current else None
             with QSignalBlocker(widget):
-                if not same_items:
-                    widget.selectionModel().clear()
-                    widget.clear()
-                for index, entry in enumerate(entries):
-                    if key == "tasks":
-                        title = entry["title"] + "\n" + STATUSES[entry["status"]] + " · " + entry["model"]
-                        if entry["effort"]:
-                            title += " · " + LEVEL_NAMES.get(entry["effort"], entry["effort"])
-                    else:
-                        title = entry["name"]
-                    item = widget.item(index) if same_items else QListWidgetItem(widget)
-                    item.setText(title)
-                    item.setToolTip(title)
-                    if not same_items:
-                        item.setData(USER_ROLE, entry["id"])
-                        if entry["id"] == selected:
-                            widget.setCurrentItem(item)
-                if widget.count() == 0:
-                    item = QListWidgetItem("暂无任务" if key == "tasks" else "暂无成果")
-                    item.setFlags(Qt.ItemFlag.NoItemFlags)
-                    widget.addItem(item)
-                elif not widget.currentItem():
+                scroll = widget.verticalScrollBar().value()
+                widget.clear()
+                for row in rows:
+                    item = QListWidgetItem(row['text'], widget)
+                    item.setData(USER_ROLE, row['id'])
+                    item.setData(INSPECTOR_TOGGLE_ROLE, row['toggle'])
+                    item.setToolTip(row['tooltip'])
+                    if not row['id']:
+                        item.setForeground(muted)
+                        if not row['toggle']:
+                            item.setFlags(Qt.ItemFlag.NoItemFlags)
+                    if (row['id'] or row['toggle']) and (row['id'], row['toggle']) == selected:
+                        widget.setCurrentItem(item)
+                if not widget.currentItem():
                     widget.setCurrentRow(0)
-        brief = self.state["session"]["brief"]
-        self.brief.setPlainText("\n\n".join(LABELS[k] + "\n" + v for k, v in brief.items() if v) or "暂无需求记录")
+                widget.verticalScrollBar().setValue(scroll)
+        brief = self.state['session']['brief']
+        self.brief.setPlainText('\n\n'.join(LABELS[k]+'\n'+v for k, v in brief.items() if v) or '暂无需求记录')
         self.inspector_action()
 
     def inspector_action(self):
         page = self.tabs.currentWidget()
-        self.detail_button.setVisible(page in (self.tasks, self.assets))
-        current = page.currentItem() if page in (self.tasks, self.assets) else None
+        listing = page in (self.tasks, self.assets)
+        self.inspector_bar.setVisible(listing)
+        self.inspector_badge.setText(self.inspector_badges.get('tasks' if page == self.tasks else 'artifacts', ''))
+        self.detail_button.setVisible(listing)
+        current = page.currentItem() if listing else None
         self.detail_button.setEnabled(bool(current and current.data(USER_ROLE)))
 
     def open_detail(self):
@@ -1496,6 +1545,8 @@ class Window(QMainWindow):
         self.refresh(force=True)
 
     def task_detail(self, item):
+        if not item or not item.data(USER_ROLE):
+            return
         jid = item.data(USER_ROLE)
         sid = self.sid
         task = self.engine.store.job(jid)
@@ -1525,6 +1576,8 @@ class Window(QMainWindow):
         dialog.open()
 
     def artifact_detail(self, item):
+        if not item or not item.data(USER_ROLE):
+            return
         asset = self.engine.store.one("SELECT * FROM artifacts WHERE id=? AND sid=?", item.data(USER_ROLE), self.sid)
         dialog = ArtifactDialog(self, asset, self.state["session"]["workspace"])
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -1913,6 +1966,10 @@ class Window(QMainWindow):
             self.title.toolTip(), Qt.TextElideMode.ElideRight, self.title.contentsRect().width()))
 
     def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.KeyPress and watched in (getattr(self, 'tasks', None), getattr(self, 'assets', None))
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
+                and self.toggle_inspector_item(watched.currentItem())):
+            return True
         if watched is getattr(self, "title", None) and event.type() == QEvent.Type.Resize:
             self.fit_title()
         if watched is getattr(self, "composer", None) and event.type() == QEvent.Type.Resize:
