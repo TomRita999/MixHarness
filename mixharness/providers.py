@@ -170,7 +170,9 @@ PROMPTS = {
 3. 资源与 Token 放大坑：无界循环、每轮重复重传全量历史、冗余全表扫描；
 4. 需求跑偏或未遵守施工红线；
 5. 临时产物与磁盘膨胀残留：若“本轮目录体积增量”显示留下未清理的大体积临时测试目录、时间戳副本或重复安装包，要求清理。
-审查结束后必须调用 submit_supervision：无硬伤填 pass；发现明确问题填 reject 并写明具体文件名、位置与原因；遇到需要用户权衡拍板的取舍填 escalate。""",
+优先服从「用户对本任务的引导」。若用户要求停止查证、跳过监工或直接写报告，立即以 escalate 收口，注明未完成核查，不得填 pass。
+单次监工最多发出 6 次模型请求、细查视频 4 次。根据「已核查清单」避免重复读取相同文件行段、成果或视频区间；证据足够就立即收口。
+审查结束后必须调用 submit_supervision：无硬伤填 pass；发现明确问题填 reject 并写明具体文件名、位置与原因；证据不足或需用户权衡时填 escalate。""",
     "engineering": """你负责会话中的工程开发与技术研究。用工具先读文件再修改，按本轮验证粒度做恰当验证。
 你可以自由执行任意 shell 命令（编译、打包、脚本、拉起应用、录屏、git/npm/dotnet/cargo/测试等）：本机客户端下可直接运行终端命令，也可调用 run_command 工具在真实宿主项目目录中执行（不受 mixharness.toml 预设清单限制；若本机沙箱受限访问项目外程序，直接调用 run_command 即可）；run_check 仅用于运行预设快照检查。
 严格遵守施工红线：不要私自加未经要求的硬编码超时、截断、禁网限制或删除原有功能。
@@ -234,6 +236,8 @@ def instructions(job):
 
 
 def tool_names(kind, payload=None):
+    if kind == 'supervision' and (payload or {}).get('force_verdict'):
+        return ['submit_supervision']
     base = TOOLS[kind]
     if kind in ("engineering", "verification") and (payload or {}).get("read_only"):
         base = [*TOOLS["side"], "ask_clarification"]

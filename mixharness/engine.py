@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -20,7 +21,30 @@ from .video_links import video_link_tokens
 from .attachments import MAX_IMAGE_TOTAL, MAX_ITEMS, video_mime
 from .reasoning import api_levels, group_for, model_available, resolve_choice, select_daybreak_model
 from .shared_window import LABELS as WINDOW_LABELS, WINDOW_FUNCTIONS, WindowShares
-from .store import CHAT_JOBS, PROVIDERS, Store, Superseded, accepts_guidance, new_id, now, pack
+from .store import CHAT_JOBS, PROVIDERS, Store, Superseded, _antigravity_base_model, accepts_guidance, new_id, now, pack
+
+
+MAX_SUPERVISION_TURNS = 6
+MAX_SUPERVISION_VIDEO_CALLS = 4
+SUPERVISION_READS = ('read_file', 'read_artifact', 'inspect_video_frames')
+SUPERVISION_SKIPPED = '已按用户引导跳过监工审查（未完成核查），报告将基于现有证据。'
+_SKIP_REVIEW = re.compile(r'(?:^|[，,。！!；;、\n])\s*(?:(?:请|现在|你|先)\s*)*'
+                          r'(?:(?:跳过|结束|停止|不用|取消)(?:监工|审查)|(?:你)?别(?:在那)?(?:一直|再)查|'
+                          r'不要再查|直接(?:撰)?写报告)')
+
+
+def _wants_skip_supervision(text):
+    # 明确的工作切换才取消任务；引用、条件和否定指令不做自动切换。
+    plain = re.sub(r'```[\s\S]*?```|`[^`]*`|“[^”]*”|「[^」]*」|"[^"]*"|(?m:^[ \t]*>[^\n]*)', '', text)
+    if re.search(r'不要跳过|别跳过|不(?:要|用)取消|先别写报告|不(?:要|能)直接|审查完再|查完再|(?:仍需|还要|继续)查|先查完', plain):
+        return False
+    return bool(_SKIP_REVIEW.search(plain))
+
+
+def _checked(call):
+    result = call.get('result')
+    return isinstance(result, dict) and bool(result) and not any(
+        field in result for field in ('error', 'cancelled', 'duplicate', 'limit_reached'))
 
 
 @contextmanager
@@ -325,6 +349,7 @@ class Engine:
             result = store.chat_message(sid, recipient, text, client_id, draft, attachments)
             self.notify(sid)
             return result
+        skipped = set()
         with store.db:
             duplicate = store.rows("SELECT seq FROM events WHERE sid=? AND client_id=?", sid, client_id)
             if duplicate:
@@ -343,11 +368,28 @@ class Engine:
                     raise ValueError("当前会话没有可以引导的任务")
                 approvals = {a["job"] for a in store.approvals(sid)}
                 seq = store.guide_message(sid, text, client_id, jobs, draft, attachments)
+                if _wants_skip_supervision(text):
+                    for job in jobs:
+                        if job['kind'] != 'supervision':
+                            continue
+                        jid = job['id']
+                        skipped.add(jid)
+                        store.db.execute("UPDATE jobs SET status='done',draft=?,error='' WHERE id=?",
+                                         (SUPERVISION_SKIPPED, jid))
+                        store.event(sid, 'progress', 'system', SUPERVISION_SKIPPED,
+                                    {'job': jid, 'kind': 'supervision', 'verdict': 'skipped', 'skipped_by_user': True})
+                    if skipped:
+                        store.wake(sid)
         if guide:
             for job in jobs:
+                jid = job["id"]
+                if jid in skipped:
+                    task = self.active.get(jid)
+                    if task and not task.done() and not task.cancelling():
+                        task.cancel()
+                    continue
                 if job["status"] != "running":
                     continue
-                jid = job["id"]
                 if jid in self.steering and jid not in approvals:
                     self.steering[jid].put_nowait((seq, text))
                     self.set_activity(dict(id=jid, sid=sid), "正在发送引导")
@@ -1045,18 +1087,73 @@ class Engine:
         self.windows.attach_image(job, request)
         return request, results, text, seq
 
+    def _supervision_turns_used(self, job):
+        saved = self.store.db.execute('SELECT COUNT(DISTINCT cursor) FROM calls WHERE job=?', (job['id'],)).fetchone()[0]
+        return max(saved, job['payload'].get('supervision_requests', 0))
+
+    def reserve_supervision_request(self, request):
+        # 先持久化领取请求额度；取消、崩溃或客户端重试都不能绕过上限。
+        with self.store.db:
+            self.store.guard(request)
+            latest = self.store.job(request['id'])
+            used = self._supervision_turns_used(latest)
+            if used >= MAX_SUPERVISION_TURNS or latest['guide_seq'] != request['guide_seq']:
+                return False
+            latest['payload']['supervision_requests'] = used + 1
+            self.store.db.execute('UPDATE jobs SET payload=? WHERE id=?', (pack(latest['payload']), request['id']))
+            request['payload']['supervision_requests'] = used + 1
+        return True
+
+    def finish_supervision(self, job, calls=(), *, exhausted=True):
+        for call in calls:
+            if call['name'] != 'submit_supervision':
+                continue
+            try:
+                args = FUNCTIONS['submit_supervision'][0].model_validate(call['args']).model_dump()
+            except ValueError:
+                continue
+            with self.store.db:
+                if 'job' in call and 'cursor' in call:
+                    self.store.tool_result(call, args)
+                self.store.apply_supervision(job, args['verdict'], args['summary'], args['issues'])
+            return True
+        if exhausted:
+            with self.store.db:
+                self.store.apply_supervision(job, 'escalate', '监工审查已达请求上限，未取得有效结论。',
+                                             ['报告仅基于现有证据；未核查的项目仍需人工确认。'])
+        return exhausted
+
     def supervision_input(self, job, session, calls=()):
-        # 独立干净的监工上下文：只传原始需求、施工红线、真实 git diff 与验证记录，避免被对话历史或 GPT 自我解释带偏。
-        sid = job["sid"]
-        payload = job["payload"]
-        context = {
+        sid = job['sid']
+        payload = job['payload']
+        used = self._supervision_turns_used(job)
+        force_verdict = used >= MAX_SUPERVISION_TURNS - 1
+        context = {}
+        if job['guide_seq']:
+            context['用户对本任务的引导'] = [e['body'] for e in self.store.rows(
+                "SELECT body FROM events WHERE sid=? AND seq<=? AND json_extract(meta,'$.guide')=1 "
+                "AND EXISTS(SELECT 1 FROM json_each(events.meta,'$.jobs') WHERE value=?) ORDER BY seq",
+                sid, job['guide_seq'], job['id'])]
+        context['审查进度'] = (f'第 {min(used + 1, MAX_SUPERVISION_TURNS)}/{MAX_SUPERVISION_TURNS} 次请求。' +
+                             ('仅可提交结论；证据不足请选 escalate。' if force_verdict else
+                              '下一次请求只提交结论，请结束查证。' if used == MAX_SUPERVISION_TURNS - 2 else
+                              '仅查关键证据，不重复核查；证据足够就提交结论。'))
+        checked = self.store.rows(
+            "SELECT DISTINCT name,args FROM calls WHERE job=? AND result IS NOT NULL "
+            "AND json_type(result,'$.error') IS NULL AND json_type(result,'$.cancelled') IS NULL "
+            "AND json_type(result,'$.duplicate') IS NULL AND json_type(result,'$.limit_reached') IS NULL ORDER BY rowid", job['id'])
+        if checked:
+            context['已核查清单'] = [dict(工具=c['name'], 参数=c['args']) for c in checked[-60:] if c['name'] in SUPERVISION_READS]
+        if job.get('draft'):
+            context['上轮审查笔记'] = job['draft'][:1200]
+        context.update({
             "原始需求": session["brief"],
             "施工红线": payload.get("constraints", []),
             "审查轮次": payload.get("review_round", 0) + 1,
             "真实代码改动": payload.get("git_changes", {}),
             "GPT 交付说明": (payload.get("engineering_output") or "")[:3000],
             "共享记录": [],
-        }
+        })
         if payload.get("disk_bloat"):
             context["本轮目录体积增量"] = payload["disk_bloat"]
         verifications = self.store.rows(
@@ -1064,20 +1161,25 @@ class Engine:
             "ORDER BY rowid DESC LIMIT 6", sid)
         if verifications:
             context["可读取的成果"] = verifications
-        request = dict(job, cursor=None, permission=session["permission"], speed=session["speed"],
-                       daybreak=session["daybreak"], context_window=self.settings.context_window)
-        resume = (calls and job["backend"] == job["cursor_backend"] == "api"
-                  and job["model"] == job["cursor_model"])
+        request = dict(job, cursor=None, permission=session['permission'], speed=session['speed'],
+                       daybreak=session['daybreak'], context_window=self.settings.context_window,
+                       payload=dict(payload, force_verdict=force_verdict, supervision_turn=used + 1))
+        resume = (calls and job['backend'] == job['cursor_backend'] == 'api'
+                  and job['model'] == job['cursor_model'])
+        ag_resumed = (job['backend'] == 'clients' and payload.get('ag_session') and
+                      payload.get('ag_model') == _antigravity_base_model(job['model']))
         if resume:
-            request["cursor"] = job["cursor"]
-        elif job["cursor"]:
-            context["本次任务的工具记录"] = self.store.rows(
-                "SELECT name,args,result FROM calls WHERE job=? ORDER BY rowid", job["id"])
+            request['cursor'] = job['cursor']
+        elif ag_resumed:
+            context['本次任务的工具记录'] = [{k: c[k] for k in ('name', 'args', 'result')} for c in calls]
+        elif job['cursor']:
+            context['本次任务的工具记录'] = self.store.rows(
+                'SELECT name,args,result FROM calls WHERE job=? ORDER BY rowid DESC LIMIT 12', job['id'])[::-1]
         limit = self.settings.context_window
         strict = bool(limit)
-        if not limit and job["backend"] == "clients":
+        if not limit and job['backend'] == 'clients':
             limit = AUTO_CLIENT_CONTEXT_WINDOW
-        if reviews := payload.get('video_reviews'):
+        if (reviews := payload.get('video_reviews')) and not ag_resumed:
             context['本轮交付视频视觉概览'] = reviews
             sources = self.sources(session)
             for entry in reviews:
@@ -1154,6 +1256,11 @@ class Engine:
                 self.set_activity(job, "正在核对项目快照")
                 sources = sources.at_snapshot(await self.verify_source(job))
             calls = self.store.calls(job)
+            if job['kind'] == 'supervision':
+                exhausted = self._supervision_turns_used(job) >= MAX_SUPERVISION_TURNS
+                pending = [c for c in calls if c['result'] is None]
+                if self.finish_supervision(job, pending, exhausted=exhausted):
+                    return
             # 恢复已保存的调用：数据库只有描述，不能把上一进程的抽帧文字冒充当前的图片输入。
             for call in calls:
                 saved = call['result'] or {}
@@ -1187,6 +1294,9 @@ class Engine:
                 self.set_status(job, "ready")
                 return
             request, results, context, seen = self.turn_input(job, session, calls)
+            if job['kind'] == 'supervision' and not self.reserve_supervision_request(request):
+                self.set_status(job, 'ready')
+                return
             if not calls and request.get('images'):
                 self.record_input_previews(job, request['images'])
             self.previews[jid] = ""
@@ -1220,8 +1330,12 @@ class Engine:
                 return
             if job["kind"] == "goal_check" and not reply.calls:
                 raise ValueError("目标核对没有返回完成依据或下一步，请恢复目标以重新核对")
-            if job["kind"] == "supervision" and not reply.calls:
-                raise ValueError("监工审查未调用 submit_supervision 提交结论")
+            if job['kind'] == 'supervision':
+                exhausted = self._supervision_turns_used(self.store.job(jid)) >= MAX_SUPERVISION_TURNS
+                if self.finish_supervision(job, reply.calls, exhausted=exhausted):
+                    return
+                if not reply.calls:
+                    raise ValueError('监工审查未调用 submit_supervision 提交结论')
             if not reply.calls and not reply.text.strip():
                 raise ValueError("模型没有返回正文或工具调用")
             if job["kind"] == "report" and not reply.calls:
@@ -1327,6 +1441,9 @@ class Engine:
                 if self.store.job(jid)["guide_seq"] > job["guide_seq"] or not self.route_is_current(job):
                     self.set_status(job, "ready")
                     return
+                if job['kind'] == 'supervision' and self._supervision_turns_used(self.store.job(jid)) >= MAX_SUPERVISION_TURNS:
+                    self.finish_supervision(job)
+                    return
                 with self.store.db:
                     result = {"error": message[:2200]}
                     if isinstance(exc, CodexTurnError):
@@ -1399,6 +1516,26 @@ class Engine:
         args = FUNCTIONS[name][0].model_validate(call["args"]).model_dump()
         sid, jid = job["sid"], job["id"]
         st = self.store
+        if job['kind'] == 'supervision' and name in SUPERVISION_READS:
+            prior = st.rows('SELECT args,result FROM calls WHERE job=? AND name=? AND result IS NOT NULL '
+                            'AND NOT (cursor=? AND cid=?) ORDER BY rowid', jid, name, call['cursor'], call['cid'])
+            successful = [c for c in prior if _checked(c)]
+            blocked = None
+            for earlier in successful:
+                try:
+                    normalized = FUNCTIONS[name][0].model_validate(earlier['args']).model_dump()
+                except ValueError:
+                    continue
+                if normalized == args:
+                    blocked = {'duplicate': True, 'note': '本任务已查过该文件或区间；请使用已有证据，不要重复调用。'}
+                    break
+            if blocked is None and name == 'inspect_video_frames' and len(successful) >= MAX_SUPERVISION_VIDEO_CALLS:
+                blocked = {'limit_reached': True, 'note': f'视频细查已达 {MAX_SUPERVISION_VIDEO_CALLS} 次，请根据已有证据收口。'}
+            if blocked:
+                with st.db:
+                    st.guard(job)
+                    st.tool_result(call, blocked)
+                return
         originals = self.sources(st.session(sid))
         if name == "assess_goal":
             with st.db:

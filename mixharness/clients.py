@@ -18,7 +18,7 @@ from .client_rpc import ClientError, Rpc, executable
 from .providers import FUNCTIONS, PROMPTS, Plan, Turn, declarations, instructions, tool_names
 from . import video_review
 from .reasoning import antigravity_groups, model_available, model_group
-from .store import CHAT_JOBS, PROVIDERS, new_id, pack
+from .store import CHAT_JOBS, PROVIDERS, _antigravity_base_model, new_id, pack
 
 
 CLIENTS = {"gemini": "antigravity", "openai": "codex"}
@@ -652,10 +652,18 @@ class PlanQuestion(Exception):
     pass
 
 
+def supervision_binding(job):
+    payload = job['payload']
+    if payload.get('ag_model') == _antigravity_base_model(job['model']):
+        return payload.get('ag_session')
+    return None
+
+
 async def antigravity_turn(engine, job, cwd, prompt, *, preview_text=True, isolated_tag=None):
     # 一个主会话只关联一条独立存储的 Antigravity 会话；并行的报告和章节顺序续接。
     sid, model, permission = job["sid"], job["model"], job["permission"]
-    direct = bool(isolated_tag) or job["kind"] in ("gemini_chat", "supervision")
+    supervisor = job['kind'] == 'supervision' and not isolated_tag
+    direct = bool(isolated_tag) or job['kind'] in ('gemini_chat', 'supervision')
     profile = private_directory(engine.home, sid)
     if direct:
         subdir = isolated_tag or ("supervise" if job["kind"] == "supervision" else "chat")
@@ -666,16 +674,22 @@ async def antigravity_turn(engine, job, cwd, prompt, *, preview_text=True, isola
         if job.get("images") and not info.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"):
             raise ClientError("当前 Antigravity 客户端不支持图片输入")
         rpc.handle_request = lambda method, params: client_approval(engine, job, method, params)
-        bound = None if direct else engine.store.session(sid)["antigravity_session"]
-        spec = {"cwd": str(cwd), "mcpServers": []}
+        bound = supervision_binding(job) if supervisor else None if direct else engine.store.session(sid)['antigravity_session']
+        spec = {'cwd': str(cwd), 'mcpServers': []}
         if bound:
-            state = await rpc.request("session/load", dict(spec, sessionId=bound))
+            state = await rpc.request('session/load', dict(spec, sessionId=bound))
         else:
-            state = await rpc.request("session/new", spec)
-            bound = state["sessionId"]
-            if not direct:
+            state = await rpc.request('session/new', spec)
+            bound = state['sessionId']
+            if supervisor:
                 with engine.store.db:
-                    engine.store.db.execute("UPDATE sessions SET antigravity_session=? WHERE id=?", (bound, sid))
+                    engine.store.guard(job)
+                    payload = engine.store.job(job['id'])['payload']
+                    payload.update(ag_session=bound, ag_model=_antigravity_base_model(model))
+                    engine.store.db.execute('UPDATE jobs SET payload=? WHERE id=?', (pack(payload), job['id']))
+            elif not direct:
+                with engine.store.db:
+                    engine.store.db.execute('UPDATE sessions SET antigravity_session=? WHERE id=?', (bound, sid))
         if permission != "full":
             mode = "auto" if permission == "auto" else "default"
             if state.get("modes", {}).get("currentModeId") != mode:
@@ -755,15 +769,31 @@ async def workflow_turn(engine, job, context, cwd):
         except PlanQuestion as question:
             return Turn(new_id(), "", [{"cid": new_id(), "name": "ask_clarification", "args": {"question": str(question)}}])
     else:
-        was_bound = False
-        if job["kind"] not in ("gemini_chat", "supervision"):
+        was_bound = bool(supervision_binding(job)) if kind == 'supervision' else False
+        if kind not in ('gemini_chat', 'supervision'):
             try:
                 was_bound = bool(engine.store.session(job["sid"]).get("antigravity_session"))
             except Exception:
                 was_bound = False
         raw = await antigravity_turn(engine, job, cwd, prompt, preview_text=schema is None)
         ag_error = _antigravity_error_text(raw)
-        if not raw.strip() or (ag_error and was_bound):
+        if (kind == 'supervision' and was_bound and not job['payload'].get('force_verdict')
+                and (not raw.strip() or 'NOT_FOUND' in ag_error or '404' in ag_error)):
+            # 独立监工会话失效时只重置当前任务的绑定；重试也必须占一次请求额度。
+            with engine.store.db:
+                engine.store.guard(job)
+                latest = engine.store.job(job['id'])
+                latest['payload'].pop('ag_session', None)
+                latest['payload'].pop('ag_model', None)
+                engine.store.db.execute('UPDATE jobs SET payload=? WHERE id=?', (pack(latest['payload']), job['id']))
+            latest.update(backend=job['backend'], guide_seq=job['guide_seq'])
+            retry, _, full_context, _ = engine.supervision_input(latest, engine.store.session(job['sid']), engine.store.calls(latest))
+            if engine.reserve_supervision_request(retry):
+                job = retry
+                retry_prompt, schema = client_prompt(job, full_context)
+                raw = await antigravity_turn(engine, job, cwd, retry_prompt, preview_text=False)
+                ag_error = _antigravity_error_text(raw)
+        elif kind != 'supervision' and (not raw.strip() or (ag_error and was_bound)):
             # Antigravity 续接旧会话偶发返回空串或跨模型/过期轨迹 404 时，重置绑定并带完整共享上下文干净重试一次。
             retry_prompt = prompt
             if job["kind"] not in ("gemini_chat", "supervision"):
@@ -795,9 +825,17 @@ async def workflow_turn(engine, job, context, cwd):
     if reply is None:
         reply = ClientReply.model_validate_json(raw.strip())
     calls = []
+    final_review = kind == 'supervision' and job['payload'].get('force_verdict')
     for call in reply.calls:
-        if call.name not in tool_names(kind, job["payload"]):
-            raise ClientError(f"任务无法使用工具 {call.name}")
-        args = FUNCTIONS[call.name][0].model_validate(json.loads(call.arguments))
-        calls.append({"cid": new_id(), "name": call.name, "args": args.model_dump()})
+        if call.name not in tool_names(kind, job['payload']):
+            if final_review:
+                continue  # 最后一轮的额外读操作不能影响已有的合法结论。
+            raise ClientError(f'任务无法使用工具 {call.name}')
+        try:
+            args = FUNCTIONS[call.name][0].model_validate(json.loads(call.arguments))
+        except ValueError:
+            if final_review:
+                continue
+            raise
+        calls.append({'cid': new_id(), 'name': call.name, 'args': args.model_dump()})
     return Turn(new_id(), reply.text, calls)
