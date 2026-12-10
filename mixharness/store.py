@@ -816,6 +816,8 @@ class Store:
                     if kind == "engineering":
                         if changes.get("constraints"):
                             payload["constraints"] = list(changes["constraints"])
+                        if changes.get("acceptance_criteria"):
+                            payload["acceptance_criteria"] = list(changes["acceptance_criteria"])
                         if changes.get("supervise") and not payload.get("read_only"):
                             payload["supervise"] = True
                             payload["review_round"] = 0
@@ -915,8 +917,9 @@ class Store:
                 "constraints": job["payload"].get("constraints", []),
                 "supervision_feedback": {"summary": summary, "issues": issues},
             }
-            if job["payload"].get("verification_scope"):
-                rework_payload["verification_scope"] = job["payload"]["verification_scope"]
+            for field in ("verification_scope", "acceptance_criteria"):
+                if job["payload"].get(field):
+                    rework_payload[field] = job["payload"][field]
             self.enqueue(session, "engineering", rework_payload, f"返工修复（第 {review_round + 1} 轮）")
         else:
             prefix = "监工提醒（已达最大返工轮次，请确认）" if verdict == "reject" else "监工提醒（需要你拍板）"

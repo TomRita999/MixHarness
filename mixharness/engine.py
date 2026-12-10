@@ -3,7 +3,6 @@ import json
 import os
 import re
 import threading
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -69,7 +68,7 @@ class Engine:
         self.activity = {}
         self.steering = {}
         self.steer_workers = {}
-        self.narration = {}
+        self.codex_failures = {}
         self.previews = {}
         self.job_images = {}
         self.changes = {}
@@ -680,54 +679,29 @@ class Engine:
             return None
 
     def record_codex_progress(self, job, text, *, milestone=False, visible=False, commentary=False):
+        if not visible:
+            return
         jid, sid = job["id"], job["sid"]
-        if visible:
-            try:
-                with self.store.db:
-                    self.store.guard(job)
-                    if commentary:
-                        self.store.event(sid, "message", "openai", text,
-                                         {"job": jid, "source": "Codex", "commentary": True, "kind": "commentary"})
-                    else:
-                        self.store.event(sid, "progress", "openai", text, {"job": jid, "source": "Codex"})
-                self.notify(sid)
-            except Superseded:
-                return
-        if job["kind"] not in ("engineering", "verification"):
-            return
-        state = self.narration.setdefault(jid, {"buffer": [], "last_at": time.monotonic(), "count": 0, "task": None})
-        state["buffer"].append(text)
-        if len(state["buffer"]) > 20:
-            state["buffer"] = state["buffer"][-20:]
-        now_t = time.monotonic()
-        enough = len(state["buffer"]) >= (3 if milestone else 5)
-        if (state["count"] < 4 and enough and (now_t - state["last_at"]) >= 25.0
-                and (state["task"] is None or state["task"].done())):
-            snippet = "\n".join(state["buffer"][-12:])[:1200]
-            state["buffer"].clear()
-            state["last_at"] = now_t
-            state["count"] += 1
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            state["task"] = loop.create_task(self._narrate_codex(job, snippet))
-
-    async def _narrate_codex(self, job, snippet):
-        jid, sid = job["id"], job["sid"]
-        system = "你是进度播报员。根据 Codex 最近的一批操作日志，用 1~2 句简短大白话（不超过 70 字）告诉用户它当前在查什么或推进到哪一步，不要照抄文件名列表，不要客套。"
-        user = f"任务：{job['title'][:200]}\n最近日志：\n{snippet}"
-        summary = await self.quick_gemini(sid, system, user, tag="narrate", timeout=15)
-        if not summary:
-            return
-        line = " ".join(summary.splitlines()).strip()[:180]
-        if not line:
-            return
         try:
             with self.store.db:
                 self.store.guard(job)
-                self.store.event(sid, "message", "gemini", line,
-                                 {"job": jid, "source": "Gemini", "narration": True, "kind": "narration"})
+                if commentary:
+                    self.store.event(sid, "message", "openai", text,
+                                     {"job": jid, "source": "Codex", "commentary": True, "kind": "commentary"})
+                    self.codex_failures.pop(jid, None)
+                else:
+                    self.store.event(sid, "progress", "openai", text, {"job": jid, "source": "Codex"})
+                    if (job["kind"] in ("engineering", "verification") and milestone
+                            and text.startswith("Codex 已运行命令：")):
+                        match = re.search(r"（退出码 (-?\d+)）$", text)
+                        if match and int(match[1]) != 0:
+                            count = min(3, self.codex_failures.get(jid, 0) + 1)
+                            if count == 3 and self.codex_failures.get(jid) != 3:
+                                self.store.event(sid, "progress", "system", "Codex 连续 3 次命令执行失败，请查看过程日志。",
+                                                 {"job": jid, "source": "MixHarness", "anomaly": True})
+                            self.codex_failures[jid] = count
+                        elif match:
+                            self.codex_failures.pop(jid, None)
             self.notify(sid)
         except Superseded:
             return
@@ -1154,6 +1128,8 @@ class Engine:
             "GPT 交付说明": (payload.get("engineering_output") or "")[:3000],
             "共享记录": [],
         })
+        if payload.get("acceptance_criteria"):
+            context["验收清单"] = payload["acceptance_criteria"]
         if payload.get("disk_bloat"):
             context["本轮目录体积增量"] = payload["disk_bloat"]
         verifications = self.store.rows(
@@ -1407,8 +1383,9 @@ class Engine:
                             "review_round": review_round,
                             "engineering_output": reply.text[:3000],
                         }
-                        if job["payload"].get("verification_scope"):
-                            sup_payload["verification_scope"] = job["payload"]["verification_scope"]
+                        for field in ("verification_scope", "acceptance_criteria"):
+                            if job["payload"].get(field):
+                                sup_payload[field] = job["payload"][field]
                         if disk_bloat:
                             sup_payload["disk_bloat"] = disk_bloat
                         if video_reviews:
@@ -1457,10 +1434,7 @@ class Engine:
             if worker:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
-            narrator = (self.narration.pop(jid, None) or {}).get("task")
-            if narrator and not narrator.done():
-                narrator.cancel()
-                await asyncio.gather(narrator, return_exceptions=True)
+            self.codex_failures.pop(jid, None)
             self.previews.pop(jid, None)
             self.notify(sid)
 

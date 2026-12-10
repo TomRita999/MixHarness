@@ -27,6 +27,8 @@ def plan_details(meta, messages):
         lines.append((title + " · " + task["model"], brief[kind]))
         if task.get("constraints"):
             lines.append(("施工红线", "；".join(task["constraints"])))
+        if task.get("acceptance_criteria"):
+            lines.append(("验收清单", "；".join(task["acceptance_criteria"])))
     for kind in meta["changed"]:
         if not brief[kind]:
             lines.append((ASSIGNMENTS[kind], "已取消"))
@@ -59,6 +61,7 @@ def describe_events(events, tasks, approvals):
     messages, outcomes, failures, reads = {}, {}, {}, {}
     decisions = {a["id"]: a for a in approvals}
     failed = {t["id"] for t in tasks if t["status"] == "failed"}
+    finished = {t["id"] for t in tasks if t["status"] in ("done", "failed", "obsolete", "stopped")}
     inputs = report_inputs(tasks)
     for task in tasks:
         if task["id"] in inputs:
@@ -66,8 +69,12 @@ def describe_events(events, tasks, approvals):
     for event in events:
         kind, meta = event["kind"], event["meta"]
         jid = meta.get("job")
-        if kind == "message" and event["actor"] == "openai" and report_input_kind(meta, inputs):
-            event["intermediate"] = True
+        if kind == "message":
+            if meta.get("commentary") or meta.get("narration"):
+                if jid in finished:
+                    event["intermediate"] = True
+            elif event["actor"] == "openai" and report_input_kind(meta, inputs):
+                event["intermediate"] = True
         if meta.get("files_read"):
             reads.setdefault(jid, {}).update(dict.fromkeys(meta["files_read"]))
         if event["actor"] == "user":

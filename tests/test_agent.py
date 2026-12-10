@@ -314,7 +314,7 @@ class AgentTests(unittest.TestCase):
                 store.apply_supervision(store.job(sup2_id), "pass", "已移除超时限制，无其他问题", [])
             self.assertEqual(store.job(rep["id"])["status"], "ready")
 
-    def test_engineering_question_codex_narration_and_gemini_guidance(self):
+    def test_engineering_question_codex_alerts_and_gemini_guidance(self):
         with open_engine(self.root, self.home) as engine:
             store = engine.store
             sid = new_id()
@@ -350,16 +350,16 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(store.session(sid)["goal_status"], "blocked")
             self.assertEqual(store.active_jobs(sid), [])
 
-            # 2) Codex 中间日志 + Gemini 节流解读 + 3) 引导时 Gemini 协同参与
+            # 2) Codex 过程保留，本地规则提醒，不调用 Gemini 播报；3) 显式引导仍可协同。
             with store.db:
                 eng2_id = store.enqueue(store.session(sid), "engineering", {"task": "继续排查"})
                 store.db.execute("UPDATE jobs SET status='running' WHERE id=?", (eng2_id,))
             eng2 = store.one("SELECT j.*,s.backend FROM jobs j JOIN sessions s ON s.id=j.sid WHERE j.id=?", eng2_id)
             delivered = []
+            quick_calls = []
 
             async def fake_quick(target_sid, system_prompt, user_prompt, *, tag="helper", timeout=15):
-                if tag == "narrate":
-                    return "Codex 正在排查登录代理与网络请求路径，下一步将定位超时原因。"
+                quick_calls.append(tag)
                 if tag == "guide":
                     return json.dumps({
                         "ack": "收到，已让 Codex 跳过 ruffle 直接检查打包脚本，报告里也会补充说明。",
@@ -371,13 +371,29 @@ class AgentTests(unittest.TestCase):
             engine.quick_gemini = fake_quick
 
             async def exercise_live():
-                engine.narration[eng2_id] = {"buffer": [], "last_at": 0.0, "count": 0, "task": None}
-                engine.record_codex_progress(eng2, "读取文件：a.py", milestone=False, visible=False)
-                engine.record_codex_progress(eng2, "读取文件：b.py", milestone=False, visible=False)
-                engine.record_codex_progress(eng2, "Codex 已运行命令：pytest（退出码 0）", milestone=True, visible=True)
-                narrator = engine.narration[eng2_id]["task"]
-                self.assertIsNotNone(narrator)
-                await narrator
+                def command(code):
+                    engine.record_codex_progress(eng2, f"Codex 已运行命令：pytest（退出码 {code}）",
+                                                 milestone=True, visible=True)
+
+                def alerts():
+                    return [e for e in store.snapshot(sid)["events"] if e["meta"].get("anomaly")]
+
+                for _ in range(2):
+                    command(1)
+                self.assertEqual(alerts(), [])
+                command(1)
+                self.assertEqual(len(alerts()), 1)
+                command(1)
+                self.assertEqual(len(alerts()), 1)
+                command(0)
+                for _ in range(3):
+                    command(1)
+                self.assertEqual(len(alerts()), 2)
+                engine.record_codex_progress(eng2, "继续排查", milestone=True, visible=True, commentary=True)
+                command(1)
+                self.assertEqual(len(alerts()), 2)
+                await asyncio.sleep(0)
+                self.assertEqual(quick_calls, [])
 
                 done = asyncio.Event()
                 async def fake_send(msg, images):
@@ -396,11 +412,8 @@ class AgentTests(unittest.TestCase):
             asyncio.run(exercise_live())
             events = store.snapshot(sid)["events"]
             narrations = [e for e in events if e["kind"] == "message" and e["meta"].get("narration")]
-            self.assertEqual(len(narrations), 1)
-            self.assertIn("正在排查登录代理", narrations[0]["body"])
-            # 进度解读消息不进入后续模型的上下文历史，避免额外 token 消耗
-            _, _, next_ctx, _ = engine.turn_input(eng2, store.session(sid), [])
-            self.assertNotIn("正在排查登录代理", next_ctx)
+            self.assertEqual(narrations, [])
+            self.assertEqual(quick_calls, ["guide"])
             self.assertTrue(any("Gemini 协同引导 ·" in e["body"] for e in events))
             self.assertEqual(len(delivered), 1)
             self.assertIn("停止排查 ruffle", delivered[0])

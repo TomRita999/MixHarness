@@ -788,11 +788,20 @@ class MessageRow(QWidget):
                 title += " · " + model
             self.author_label = label(title, "messageAuthor")
             box.addWidget(self.author_label)
-            if (expanded_jobs is not None and event["actor"] == "openai" and event["kind"] == "message"
-                    and scope in ("engineering", "verification") and not meta.get("needs_input")):
+            note = meta.get("commentary") or meta.get("narration")
+            intermediate_output = (event["actor"] == "openai" and scope in ("engineering", "verification")
+                                   and not meta.get("needs_input"))
+            if expanded_jobs is not None and event["kind"] == "message" and (note or intermediate_output):
                 self.expanded_jobs = expanded_jobs
-                self.job = meta.get("job") or event["seq"]
-                self.result_toggle = disclosure("GPT 中间输出 · " + LABELS[scope])
+                if note:
+                    self.job = f"note-{event['seq']}"
+                    preview = next((" ".join(line.split()) for line in event["body"].splitlines() if line.strip()), "")
+                    preview = preview if len(preview) <= 36 else preview[:35] + "…"
+                    toggle_text = title + (" · " + preview if preview else "")
+                else:
+                    self.job = meta.get("job") or event["seq"]
+                    toggle_text = "GPT 中间输出 · " + LABELS[scope]
+                self.result_toggle = disclosure(toggle_text)
                 self.result_toggle.setToolTip(title)
                 self.result_toggle.setChecked(self.job in expanded_jobs)
                 self.result_toggle.toggled.connect(self.toggle_result)
@@ -1258,8 +1267,9 @@ class Timeline(QScrollArea):
             self.records.append("\n".join(s for s in [event.get("notice"), event["body"], *trace, *names] if s))
             changed = True
             if kind == "progress":
-                self.progress(event["body"], event.get("approval_label"),
-                              event.get("meta", {}).get("media_previews"), sid=event.get("sid"))
+                meta = event.get("meta", {})
+                title = event.get("approval_label") or ("命令连续失败" if meta.get("anomaly") else None)
+                self.progress(event["body"], title, meta.get("media_previews"), sid=event.get("sid"))
                 continue
             row = MessageRow(event, self.input_library, self.retry, self.workspace, self.expanded_jobs)
             self.event_rows[event["seq"]] = row
